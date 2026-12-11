@@ -40,7 +40,14 @@ def test_focal_from_35mm_matches_depth_pro_2_exactly() -> None:
 
     Depth Pro 2 computes ``f_mm * diagonal_px / sqrt(36**2 + 24**2)``; ours goes through the
     sensor width but is algebraically the same. Asserting equivalence beats guessing a range.
+
+    Skipped without vendor/ml-depth-pro-2: that checkout comes from setup.sh (the legacy
+    stack), so a bare clone will not have it.
     """
+    pytest.importorskip(
+        "depth_pro_2",
+        reason="needs vendor/ml-depth-pro-2 from ./setup.sh (legacy stack)",
+    )
     from depth_pro_2.utils import fpx_from_f35
 
     for width, height, f_mm in [(4032, 3024, 26.0), (2592, 1944, 3.7), (2817, 3627, 70.0)]:
