@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fermi — photogrammetry showcase</title>
+<!-- Inline favicon: without it the browser requests /favicon.ico and logs a 404. -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23171a1f'/%3E%3Cpath d='M8 22V10h13' stroke='%236ea8fe' stroke-width='3' fill='none'/%3E%3Cpath d='M8 16h9' stroke='%236ea8fe' stroke-width='3'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0e1013; --panel: #171a1f; --line: #262b33;
+    --text: #e8eaed; --muted: #9aa4b2; --accent: #6ea8fe;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header { padding: 28px 32px 18px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .sub code { color: var(--accent); }
+  .grid {
+    display: grid; gap: 18px; padding: 24px 32px 48px;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px;
+    overflow: hidden; cursor: pointer; transition: border-color .15s, transform .15s;
+  }
+  .card:hover { border-color: var(--accent); transform: translateY(-2px); }
+  .card img { width: 100%; height: 210px; object-fit: cover; display: block; background: #000; }
+  .card .meta { padding: 12px 14px; }
+  .card .name { font-size: 13px; font-weight: 600; margin-bottom: 6px; word-break: break-all; }
+  .stats { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    font-size: 11px; color: var(--muted); background: #0f1216;
+    border: 1px solid var(--line); border-radius: 999px; padding: 2px 9px;
+  }
+  .chip.good { color: #7ee2a8; border-color: #234; }
+  dialog {
+    border: none; padding: 0; background: transparent;
+    max-width: min(1180px, 96vw); width: 100%; color: var(--text);
+  }
+  dialog::backdrop { background: rgba(4,6,9,.88); }
+  .viewer { background: var(--panel); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; }
+  .stage { position: relative; height: min(66vh, 620px); background: #05070a; }
+  model-viewer { width: 100%; height: 100%; --poster-color: transparent; }
+  .compare {
+    position: absolute; inset: 0; pointer-events: none;
+    display: flex; align-items: center; justify-content: center;
+  }
+  /* display:flex above beats the user-agent [hidden]{display:none} rule, so without this
+     the hidden attribute is inert and the overlay can never be switched off. */
+  .compare[hidden] { display: none; }
+  .compare img { max-width: 100%; max-height: 100%; opacity: .55; }
+  .bar {
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    padding: 12px 16px; border-top: 1px solid var(--line);
+  }
+  button, select {
+    font: inherit; font-size: 13px; color: var(--text); background: #1f242b;
+    border: 1px solid var(--line); border-radius: 8px; padding: 7px 12px; cursor: pointer;
+  }
+  button:hover { border-color: var(--accent); }
+  button[aria-pressed="true"] { background: #24405f; border-color: var(--accent); }
+  .spacer { flex: 1; }
+  .facts {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 1px; background: var(--line); border-top: 1px solid var(--line);
+  }
+  .fact { background: var(--panel); padding: 10px 14px; }
+  .fact b { display: block; font-size: 11px; color: var(--muted); font-weight: 500; margin-bottom: 3px; }
+  .fact span { font-size: 13px; font-variant-numeric: tabular-nums; }
+  .status { position: absolute; left: 50%; top: 50%; transform: translate(-50%,-50%);
+    color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Fermi — single-photo 3D models</h1>
+  <div class="sub">
+    7 photos &rarr; <code>Pixal3D</code> (MIT, TRELLIS.2 backbone) &rarr; textured GLB.
+    Background removal <code>BEN3</code>, metric depth <code>DA3METRIC-LARGE</code>.
+    Click a card to inspect. All geometry below is read back from the binaries, not estimated.
+  </div>
+</header>
+
+<main class="grid" id="grid"></main>
+
+<dialog id="viewer">
+  <div class="viewer">
+    <div class="stage">
+      <model-viewer id="mv" camera-controls auto-rotate shadow-intensity="1"
+        exposure="1" environment-image="neutral" tone-mapping="aces"></model-viewer>
+      <div class="compare" id="compare" hidden><img id="compareImg" alt="source photo"></div>
+      <div class="status" id="status">loading&hellip;</div>
+    </div>
+    <div class="bar">
+      <button id="rotate" aria-pressed="true">auto-rotate</button>
+      <button id="compareBtn" aria-pressed="false">overlay photo</button>
+      <select id="bg">
+        <option value="#05070a">dark background</option>
+        <option value="#ffffff">white background</option>
+        <option value="#7a8896">grey background</option>
+      </select>
+      <span class="spacer"></span>
+      <a id="download" href="#"><button>download GLB</button></a>
+      <a id="downloadCore" href="#"><button title="JPEG/PNG textures, no extensions — opens in viewers that reject EXT_texture_webp">download GLB (any viewer)</button></a>
+      <button id="close">close</button>
+    </div>
+    <div class="facts" id="facts"></div>
+  </div>
+</dialog>
+
+<!-- model-viewer ships as an ES module (its bundle ends in `export{...}`), so it needs
+     type="module"; loaded as a classic script the export statement is a syntax error.
+     The bundle self-registers the <model-viewer> element and exports ModelViewerElement,
+     so importing it here hands back the very same instance the page uses. -->
+<script type="module">
+  import { ModelViewerElement } from './vendor/model-viewer.min.js';
+  // Every compressed GLB declares EXT_meshopt_compression as required, and GLTFLoader throws
+  // "setMeshoptDecoder must be called before loading compressed files" without one. The
+  // decoder is vendored rather than pulled from a CDN so the gallery works offline.
+  ModelViewerElement.meshoptDecoderLocation = 'vendor/meshopt_decoder.js';
+  window.modelViewerReady = true;
+</script>
+<script>
+const fmt = n => n.toLocaleString('en-US');
+const mb = n => (n / 1e6).toFixed(1) + ' MB';
+let models = [];
+
+function chip(text, good) {
+  const s = document.createElement('span');
+  s.className = 'chip' + (good ? ' good' : '');
+  s.textContent = text;
+  return s;
+}
+
+function card(entry) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.tabIndex = 0;
+  const img = document.createElement('img');
+  img.loading = 'lazy';
+  img.alt = entry.title;
+  if (entry.thumb) img.src = entry.thumb;
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  const name = document.createElement('div');
+  name.className = 'name';
+  name.textContent = entry.id;
+  const stats = document.createElement('div');
+  stats.className = 'stats';
+  stats.append(
+    chip(fmt(entry.triangles) + ' tris', true),
+    chip(fmt(entry.vertices) + ' verts'),
+    chip(mb(entry.bytes)),
+    chip(entry.hasTexture ? 'textured' : 'no texture', entry.hasTexture),
+  );
+  meta.append(name, stats);
+  el.append(img, meta);
+  el.addEventListener('click', () => open(entry));
+  el.addEventListener('keydown', e => { if (e.key === 'Enter') open(entry); });
+  return el;
+}
+
+function facts(entry) {
+  const rows = [
+    ['triangles', fmt(entry.triangles)],
+    ['vertices', fmt(entry.vertices)],
+    ['compressed size', mb(entry.bytes)],
+    ['original size', mb(entry.fullBytes)],
+    ['UV / normals', (entry.hasUv ? 'uv ' : '') + (entry.hasNormal ? 'normals' : '')],
+    ['bbox extent', entry.bboxExtent.map(v => v.toFixed(3)).join(' × ')],
+    ['extensions', entry.extensions.join(', ') || 'none'],
+  ];
+  const host = document.getElementById('facts');
+  host.textContent = '';
+  for (const [label, value] of rows) {
+    const d = document.createElement('div');
+    d.className = 'fact';
+    const b = document.createElement('b'); b.textContent = label;
+    const s = document.createElement('span'); s.textContent = value;
+    d.append(b, s);
+    host.append(d);
+  }
+}
+
+const dialog = document.getElementById('viewer');
+const mv = document.getElementById('mv');
+const statusEl = document.getElementById('status');
+
+function open(entry) {
+  facts(entry);
+  statusEl.hidden = false;
+  statusEl.textContent = 'loading ' + mb(entry.bytes) + '…';
+  mv.src = entry.model;
+  document.getElementById('download').href = entry.fullModel;
+  document.getElementById('download').download = entry.id + '.glb';
+  // The extension-free copy is the one desktop and online viewers accept; the original marks
+  // EXT_texture_webp as required and they refuse it.
+  const coreLink = document.getElementById('downloadCore');
+  coreLink.href = entry.coreModel || entry.fullModel;
+  coreLink.download = entry.id + '.glb';
+  coreLink.hidden = !entry.coreModel;
+  const compareImg = document.getElementById('compareImg');
+  compareImg.src = entry.sourcePhoto || '';
+  document.getElementById('compare').hidden = true;
+  document.getElementById('compareBtn').setAttribute('aria-pressed', 'false');
+  dialog.showModal();
+}
+
+mv.addEventListener('load', () => { statusEl.hidden = true; });
+mv.addEventListener('error', () => { statusEl.textContent = 'failed to load model'; });
+document.getElementById('close').addEventListener('click', () => dialog.close());
+dialog.addEventListener('close', () => { mv.src = ''; });
+
+document.getElementById('rotate').addEventListener('click', e => {
+  mv.autoRotate = !mv.autoRotate;
+  e.currentTarget.setAttribute('aria-pressed', String(mv.autoRotate));
+});
+document.getElementById('compareBtn').addEventListener('click', e => {
+  const box = document.getElementById('compare');
+  box.hidden = !box.hidden;
+  e.currentTarget.setAttribute('aria-pressed', String(!box.hidden));
+});
+document.getElementById('bg').addEventListener('change', e => {
+  mv.style.background = e.target.value;
+});
+
+fetch('manifest.json')
+  .then(r => r.json())
+  .then(data => {
+    models = data.models;
+    const grid = document.getElementById('grid');
+    for (const entry of models) grid.append(card(entry));
+    document.title = `Fermi — ${data.count} models`;
+  })
+  .catch(err => {
+    document.getElementById('grid').textContent = 'could not load manifest.json: ' + err;
+  });
+</script>
+</body>
+</html>
