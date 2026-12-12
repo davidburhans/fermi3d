@@ -48,7 +48,10 @@ class InferenceRunner(Protocol):
 #: live via the webapp on 2026-11-11 — and whose licence is CC-BY-NC-SA, which
 #: this project excludes anyway. run_pixal3d.sh bypasses both with --fov 0.2;
 #: the runner must do the same or every single-photo job dies ~35 s in.
-#: Override with FERMI3D_FOV (radians); set it <= 0 to attempt the MoGe path.
+#: Override the value with FERMI3D_FOV (radians, must be positive). There is no
+#: "use MoGe instead" option: the pinned repo is empty (hard 404) and its licence
+#: is CC-BY-NC-SA, which this project excludes — a non-positive or malformed
+#: FERMI3D_FOV falls back to the default rather than walking into that 404.
 DEFAULT_FOV_RADIANS = 0.2
 
 
@@ -86,9 +89,15 @@ class Pixal3DRunner:
             "--output", str(output),
             "--model_path", self._model,
         ]
-        fov = float(os.environ.get("FERMI3D_FOV", DEFAULT_FOV_RADIANS))
-        if fov > 0:
-            command += ["--fov", str(fov)]
+        # A non-positive or malformed override falls back to the default: the
+        # MoGe path it would select is a guaranteed 404 on an empty repo.
+        try:
+            fov = float(os.environ.get("FERMI3D_FOV", DEFAULT_FOV_RADIANS))
+        except ValueError:
+            fov = DEFAULT_FOV_RADIANS
+        if fov <= 0:
+            fov = DEFAULT_FOV_RADIANS
+        command += ["--fov", str(fov)]
         if low_vram:
             command.append("--low_vram")
         return command

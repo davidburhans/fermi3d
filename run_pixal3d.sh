@@ -13,7 +13,7 @@
 # Usage:
 #   ./run_pixal3d.sh                      # all photos, standard mode, 1536 res, needs ~25 GB free
 #   ./run_pixal3d.sh --low_vram           # ~7 GB peak, fits a 16 GB card, ~29% slower
-#   ./run_pixal3d.sh --fov 0.2            # skip MoGe FOV estimation
+#   ./run_pixal3d.sh --fov 0.35           # override the default manual FOV (0.2 rad)
 #   FERMI3D_SOURCE=in FERMI3D_OUT=out ./run_pixal3d.sh
 #
 # Flags after this script are forwarded verbatim to vendor/Pixal3D/inference.py.
@@ -85,7 +85,10 @@ shopt -s nullglob
 photos=( "$SOURCE"/*.jpg "$SOURCE"/*.jpeg "$SOURCE"/*.png "$SOURCE"/*.JPG "$SOURCE"/*.PNG )
 shopt -u nullglob
 if [[ ${#photos[@]} -eq 0 ]]; then
-  echo "run_pixal3d.sh: no images in $SOURCE" >&2; exit 1
+  echo "run_pixal3d.sh: no images in $SOURCE" >&2
+  echo "  Put photos there (mkdir -p $SOURCE && cp your-photos $SOURCE/)," >&2
+  echo "  or point somewhere else: FERMI3D_SOURCE=/path/to/photos ./run_pixal3d.sh" >&2
+  exit 1
 fi
 echo "found ${#photos[@]} image(s)"
 
@@ -163,6 +166,24 @@ if [[ "${free_mib:-0}" -lt "$needed" ]]; then
 fi
 echo "  free VRAM: ${free_mib} MiB (need ~$((needed/1000)) GB)" | tee -a "$LOG"
 
+# FOV default: MoGe estimation is not a viable option — Ruicheng/moge-2-vitl is an
+# EMPTY repo (model.pt 404s, verified 2026-11-11) and CC-BY-NC-SA besides, so this
+# project never uses it. Default to the same manual 0.2 rad the webapp uses. An
+# explicit --fov on the command line wins; FERMI3D_FOV (positive) overrides the
+# default; a non-positive or malformed value is an error, not a 404.
+FOV_ARGS=()
+if [[ " $* " != *" --fov "* ]]; then
+  fov="${FERMI3D_FOV:-0.2}"
+  if ! awk "BEGIN{exit !($fov > 0)}" 2>/dev/null; then
+    echo "run_pixal3d.sh: FERMI3D_FOV='$fov' is not a positive number." >&2
+    echo "  MoGe FOV estimation is not an option (empty upstream repo, NC licence);" >&2
+    echo "  set FERMI3D_FOV to a positive radian value (default 0.2) or pass --fov." >&2
+    exit 1
+  fi
+  FOV_ARGS=(--fov "$fov")
+fi
+echo "  FOV: ${FOV_ARGS[*]}" | tee -a "$LOG"
+
 ok=0; failed=0
 for photo in "${photos[@]}"; do
   name="$(basename "${photo%.*}")"
@@ -172,12 +193,11 @@ for photo in "${photos[@]}"; do
   echo "=== $name ===" | tee -a "$LOG"
   start=$SECONDS
 
-  # --fov is only passed when the caller asked for it; otherwise MoGe estimates it.
   "$PY" "$INFER" \
     --image "$photo" \
     --output "$target" \
     --model_path "$MODEL" \
-    "$@" 2>&1 | tee -a "$LOG"
+    "${FOV_ARGS[@]}" "$@" 2>&1 | tee -a "$LOG"
 
   status=${PIPESTATUS[0]}
   elapsed=$((SECONDS - start))

@@ -21,6 +21,12 @@ port="${2:-8899}"
 
 case "$cmd" in
   start)
+    if [[ ! -x "$PYTHON" ]]; then
+      echo "serve.sh: no virtualenv at $ROOT/.venv." >&2
+      echo "  Run 'uv sync --extra dev' (or ./setup.sh) first, or start directly:" >&2
+      echo "    uv run python -m fermi3d.webapp.server" >&2
+      exit 1
+    fi
     systemctl --user stop "$UNIT" 2>/dev/null || true
     sleep 1
     # cd to the repo root so the worker's relative paths (vendor/, weights/) resolve;

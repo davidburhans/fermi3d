@@ -8,7 +8,7 @@ bottom if the set changes.
 
 ## Active pipeline — `run_pixal3d.sh`
 
-These are the only weights the seven shipped GLBs depend on. **23.94 GiB total.**
+These are the only weights the pipeline's GLB outputs depend on. **23.94 GiB total.**
 
 | # | Model | Artifact | Size | Licence | Role |
 |---|---|---|---|---|---|
@@ -48,7 +48,7 @@ Pixal3D's own licence file reads `MIT License / Copyright (c) 2026 Tencent`
 
 ## Superseded stack — not used by `run_pixal3d.sh`
 
-Kept on disk from the earlier iterations. None of these contribute to the seven GLBs.
+Kept on disk from the earlier iterations. None of these contribute to any generated GLB.
 
 | Model | Artifact | Size | Licence | Why it stopped |
 |---|---|---|---|---|
@@ -67,13 +67,13 @@ and the card carries no restrictive clause. It was disqualified for a different 
 FLUX.2-dev's VAE, and FLUX.2-dev is under BFL's Non-Commercial License. grog3d is the genuinely
 non-commercial one (FAIR Noncommercial Research).
 
-## Licence summary for the shipped models
+## Licence summary for generated models
 
-The seven GLBs are outputs of models 1–9 above.
+Every GLB the pipeline produces is an output of models 1–9 above.
 
 - **MIT:** Pixal3D (all 7 checkpoints), BiRefNet — unambiguous.
 - **Meta DINOv3 License:** the image-conditioning encoder. Permissive in grant, custom in terms.
-- **Not present in the shipped path:** Apple Depth Pro 2 (research-only) and the idol/FLUX chain.
+- **Not present in the pipeline path:** Apple Depth Pro 2 (research-only) and the idol/FLUX chain.
 
 ## Disk accounting
 

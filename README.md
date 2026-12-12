@@ -66,6 +66,10 @@ uv run python -m fermi3d.webapp.server  # serves on http://127.0.0.1:8899/
   (first photo = front view), so it works best on shots actually taken walking around the subject.
 - Submitting while the GPU is too busy is **rejected with the exact numbers** (free vs needed MiB),
   never silently queued; retry from the job table once the card is free.
+- Finished models get an **⛶ enlarge** button (large preview — drag to orbit, scroll/pinch to
+  zoom) and a **delete** button (removes the job, its GLB, and its staged uploads).
+- The server runs an **environment doctor** at boot and serves it at `/api/health`; the page
+  banners anything wrong (missing venv, unapplied patches, busy GPU) before you click Convert.
 - State survives restarts: an append-only fsynced journal records every job event before the
   projection is written, a corrupt projection is archived and healed from the journal, and jobs
   left RUNNING by a restart are marked failed on boot so you can retry them.
@@ -79,7 +83,7 @@ pin the core environment, and `./setup.sh` runs `uv sync` against it.
 
 ```bash
 uv sync --extra dev --extra legacy   # or just ./setup.sh, which also fetches weights
-uv run pytest -q                     # 116 CPU-only tests
+uv run pytest -q                     # 141 CPU-only tests
 
 ./setup_da3.sh         # DA3 metric depth (Apache-2.0, the default) — separate env, numpy<2
 ./setup_pixal3d.sh     # Pixal3D: venv, torch cu132, CUDA extensions (~15 min)
@@ -88,6 +92,9 @@ uv run pytest -q                     # 116 CPU-only tests
 ./run_pixal3d.sh       # the 3D models — needs the GPU free; photos from in/ (or FERMI3D_SOURCE=dir)
 ./run_all.sh           # BEN3 cut-out + DA3 depth + point cloud/mesh
 ```
+
+`in/` is gitignored, so on a fresh clone create it first: `mkdir -p in` and copy photos in
+(the webapp needs no such folder — you upload through the page).
 
 Why three environments instead of one lock: DA3 pins `numpy<2` while the main stack runs
 numpy 2.x, and Pixal3D's CUDA extensions need torch built against the system nvcc major
@@ -100,9 +107,13 @@ Useful flags (forwarded to Pixal3D):
 
 ```bash
 ./run_pixal3d.sh --low_vram     # 6.7 GB measured peak instead of 24 GB; fits a 16 GB card, ~29% slower
-./run_pixal3d.sh --fov 0.2      # skip MoGe FOV estimation (see Known issues)
+./run_pixal3d.sh --fov 0.35     # override the default manual FOV (0.2 rad)
 ./run_pixal3d.sh --resolution 1024
+FERMI3D_FOV=0.3 ./run_pixal3d.sh  # same override, for callers that set env instead of flags
 ```
+
+The webapp honours the same `FERMI3D_FOV` variable (default 0.2 rad). MoGe FOV estimation is
+never attempted by either entry point — see Known issues for why.
 
 ## Why cu132 and not cu128
 
@@ -159,7 +170,9 @@ Two of those needed real verification rather than inference:
 
 ## Result
 
-All 7 Fermi photos converted. Each GLB is a valid glTF 2.0 binary with embedded texture:
+Historical validation run — the project started from the developer's pet photos ("Fermi"), but the
+tool itself is general-purpose: any photo folder in, any models out. All 7 validation photos
+converted; each GLB is a valid glTF 2.0 binary with embedded texture:
 
 ```
   OK  IMG_20180412_113917151.glb       verts= 625996 tris= 927573 uv=True tex=True
@@ -278,10 +291,13 @@ Fixed, but worth recording because each one cost a failed batch:
 
 Still open:
 
-**MoGe FOV estimation is broken upstream.** Pixal3D defaults `MOGE_MODEL_NAME` to
-`Ruicheng/moge-2-vitl`, which is an **empty repository** — `model.pt` returns 404. Pass `--fov 0.2`
-(Pixal3D's own suggested value), or point it at `microsoft/moge-2-vitb-normal`, which does ship a
-real `model.pt` but is a smaller ViT-B variant.
+**MoGe FOV estimation is not used, by design.** Pixal3D's upstream default estimates the camera
+FOV with MoGe-2 from `Ruicheng/moge-2-vitl` — an **empty repository** (`model.pt` hard-404s,
+observed live) under a CC-BY-NC-SA licence this project excludes. Both entry points therefore
+default to the manual `--fov 0.2` (Pixal3D's own suggested value): the webapp via `FERMI3D_FOV`
+(a non-positive or malformed value falls back to the default rather than walking into the 404),
+the CLI via the same variable or an explicit `--fov` (a bad `FERMI3D_FOV` is a hard error).
+There is deliberately no option to re-enable MoGe.
 
 **DA3's metric scale does not respond to focal length.** DA3METRIC-LARGE returns identical depth
 for focal lengths from 175 px to 1000 px, and returns `intrinsics=None` regardless of what is
@@ -299,7 +315,7 @@ output's plausible metric range instead.
 
 ## Verified
 
-- 116 unit tests pass on CPU (`uv run pytest -q`).
+- 141 unit tests pass on CPU (`uv run pytest -q`).
 - Full BEN3 → DA3 → unproject chain ran end to end on CPU on a real Fermi photo: clean cut-out,
   metric depth (median 1.25 m, sky excluded via DA3's own sky mask), point cloud **and** Poisson
   mesh written, and a depth map whose contrast was inspected visually.
@@ -327,6 +343,8 @@ The layout of the code behind it (all under `src/fermi3d/webapp/`), dependencies
 - `journal.py` — append-only, fsynced event log; the recovery source of truth.
 - `store.py` — job store: journal-before-mutate writes, corrupt-proof projection.
 - `gpu.py` — free-VRAM probe (port) + `nvidia-smi` adapter; measured gate thresholds.
+- `doctor.py` — environment preflight (venv, vendor, patch state, weights, rembg
+  licence, VRAM, torch arch kernels, natten); runs at boot, served at `/api/health`.
 - `multiview.py` — synthesizes the posed `transforms.json` the multi-view path needs.
 - `runner.py` — Pixal3D subprocess adapter (port + real impl).
 - `service.py` — orchestration: submit gate, serial worker, post-processing.
@@ -342,8 +360,10 @@ Two details worth knowing:
 
 ## Not yet done
 
-- **No multi-view fusion.** Each model comes from a single photo, so the side facing away from the
-  camera is inferred rather than observed.
+- **Fusion quality depends on your photos.** Multi-view fusion exists (the Fuse checkbox), but it
+  synthesizes camera poses by spreading the photos evenly on an orbit; photos not actually taken
+  walking around the subject at similar distance and height fuse poorly. A single photo still
+  infers the side facing away from the camera rather than observing it.
 - **Textures are soft.** NAF is off (see below), so the high-frequency half of the attention
   features contributes nothing; detail is slightly smoother than a NAF-enabled run would give.
 - **No scale calibration.** Models are normalised to a unit-ish box; `--fov 0.2` is an assumption,
@@ -360,10 +380,13 @@ fermi3d/
 ├── setup_pixal3d.sh        # current stack: venv, torch cu132, CUDA extensions
 ├── run_pixal3d.sh          # serial Pixal3D run, one process per photo
 ├── run_all.sh              # BEN3 + DA3 depth + point cloud/mesh
+├── patches/pixal3d.patch   # fermi3d fixes to vendor/Pixal3D (NAF guard, feature
+│                           #   width padding, VRAM release) — setup applies them;
+│                           #   they are NOT upstream and the pipeline needs them
 ├── src/fermi3d/            # typed pipeline: ports/adapters/pipeline/report/retexture
-│   └── webapp/             # photo->3D web app: jobs/journal/store/gpu/multiview/
-│                           #   runner/service/http_api/server
-├── tests/                  # 116 CPU-only tests
+│   └── webapp/             # photo->3D web app: jobs/journal/store/gpu/doctor/
+│                           #   multiview/runner/service/http_api/server
+├── tests/                  # 141 CPU-only tests
 ├── showcase/               # web front end
 │   ├── index.html          # upload + job queue + model gallery (model-viewer)
 │   ├── serve.py            # thin entry point over fermi3d.webapp.server

@@ -1,7 +1,7 @@
 [project]
 name = "fermi3d"
 version = "0.1.0"
-description = "Single-photo to textured 3D model pipeline (Pixal3D / DA3) with a web showcase"
+description = "Photo-to-3D model pipeline (Pixal3D): CLI batch runner plus a web app for user-submitted photos"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
