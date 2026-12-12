@@ -1,10 +1,10 @@
-"""Command-line entry point for the Fermi photo-to-3D pipeline.
+"""Command-line entry point for the photo-to-3D pipeline.
 
 Wires adapters to the pipeline, runs it, and writes a comparison report. Nothing here knows how
 a model works; it only assembles and reports.
 
 Example:
-    python -m fermi3d.cli --source ../fermi --out out --backend both
+    python -m fermi3d.cli --source in --out out --backend both
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from .config import PipelineConfig
 from .pipeline import Pipeline, default_builders
 from .report import write_report
 
-DEFAULT_SOURCE = Path("../fermi")
+DEFAULT_SOURCE = Path("in")
 DEFAULT_OUTPUT = Path("out")
 
 

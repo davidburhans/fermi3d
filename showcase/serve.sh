@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Start or stop the Fermi showcase server.
+# Start or stop the fermi3d webapp server (gallery + upload + job API).
 #
 # Runs under systemd --user so the server outlives the shell that started it; a plain
 # backgrounded process gets reaped and the page stops responding.
@@ -23,8 +23,12 @@ case "$cmd" in
   start)
     systemctl --user stop "$UNIT" 2>/dev/null || true
     sleep 1
+    # cd to the repo root so the worker's relative paths (vendor/, weights/) resolve;
+    # --repo-root is passed explicitly anyway so cwd never matters.
+    cd "$ROOT"
     systemd-run --user --unit="$UNIT" --setenv=PATH="$PATH" \
-      "$PYTHON" "$SERVER" --host 0.0.0.0 --port "$port" >/dev/null
+      "$PYTHON" "$SERVER" --host 0.0.0.0 --port "$port" \
+      --repo-root "$ROOT" --static-dir "$ROOT/showcase" >/dev/null
     sleep 3
     # Read the port back from the journal: serve.py falls through to the next free port
     # when the requested one is taken, so the unit name alone does not tell you where

@@ -1,0 +1,142 @@
+"""Domain model for webapp conversion jobs.
+
+Pure domain: no I/O, no HTTP, no torch. A Job is an immutable record; every state
+change produces a new Job via :func:`advanced`, and :data:`ALLOWED_TRANSITIONS` is
+the single place that decides what is legal. Keeping the machine here means the
+store, the worker and the HTTP layer all agree without importing each other.
+
+Example:
+    >>> job = new_job(kind="single", photos=("tok1",), low_vram=True)
+    >>> advanced(job, JobStatus.QUEUED).status is JobStatus.QUEUED
+    True
+"""
+
+from __future__ import annotations
+
+import enum
+import time
+import uuid
+from dataclasses import dataclass, replace
+
+
+class JobStatus(str, enum.Enum):
+    """Lifecycle of one conversion request.
+
+    ``str`` subclass so JSON serialization is the bare value ("queued"), which
+    keeps the journal, the projection and the API all speaking one vocabulary.
+    """
+
+    UPLOADED = "uploaded"    #: photos staged, no conversion asked for yet
+    QUEUED = "queued"        #: accepted, waiting for the GPU
+    RUNNING = "running"      #: inference subprocess in flight
+    DONE = "done"            #: GLB written and published
+    FAILED = "failed"        #: inference ran and failed; retryable
+    REJECTED = "rejected"    #: not enough free VRAM at submit/run time; retryable
+
+
+#: Legal transitions, and nothing else. UPLOADED->REJECTED is the submit-time gate
+#: firing; QUEUED->REJECTED covers "VRAM freed up between submit and run";
+#: FAILED/REJECTED->QUEUED is the user-initiated retry.
+ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
+    JobStatus.UPLOADED: frozenset({JobStatus.QUEUED, JobStatus.REJECTED}),
+    JobStatus.QUEUED: frozenset({JobStatus.RUNNING, JobStatus.REJECTED}),
+    JobStatus.RUNNING: frozenset({JobStatus.DONE, JobStatus.FAILED, JobStatus.REJECTED}),
+    JobStatus.DONE: frozenset(),
+    JobStatus.FAILED: frozenset({JobStatus.QUEUED}),
+    JobStatus.REJECTED: frozenset({JobStatus.QUEUED}),
+}
+
+#: Kinds of conversion. "single" runs inference.py per photo; "fusion" runs
+#: inference_mv.py once over all photos as posed views of one object.
+KIND_SINGLE = "single"
+KIND_FUSION = "fusion"
+
+
+@dataclass(frozen=True)
+class Job:
+    """One conversion request: N staged photos -> one GLB."""
+
+    id: str
+    kind: str
+    photos: tuple[str, ...]  #: staged upload tokens, in view order
+    low_vram: bool
+    status: JobStatus
+    created: float
+    updated: float
+    client_id: str = ""      #: caller-supplied, makes submit idempotent (repush)
+    error: str = ""
+    model: str | None = None  #: file name under models/ once DONE
+
+
+def new_job(
+    *,
+    kind: str,
+    photos: tuple[str, ...],
+    low_vram: bool,
+    client_id: str = "",
+    job_id: str | None = None,
+) -> Job:
+    """Create a job in UPLOADED state. ``job_id`` exists for journal replay."""
+    now = time.time()
+    return Job(
+        id=job_id or uuid.uuid4().hex[:12],
+        kind=kind,
+        photos=tuple(photos),
+        low_vram=low_vram,
+        status=JobStatus.UPLOADED,
+        created=now,
+        updated=now,
+        client_id=client_id,
+    )
+
+
+def advanced(job: Job, status: JobStatus, **changes: object) -> Job:
+    """Return ``job`` in ``status``, refusing illegal transitions.
+
+    Raises ValueError with the offending pair when the transition is not legal,
+    because a bad transition here is a programming error, not user error.
+
+    Example:
+        >>> advanced(new_job(kind="single", photos=("a",), low_vram=True),
+        ...          JobStatus.QUEUED).status.value
+        'queued'
+    """
+    if status not in ALLOWED_TRANSITIONS[job.status]:
+        raise ValueError(
+            f"illegal transition {job.status.value!r} -> {status.value!r} for job {job.id!r}; "
+            f"allowed from {job.status.value!r}: "
+            f"{sorted(s.value for s in ALLOWED_TRANSITIONS[job.status])}"
+        )
+    return replace(job, status=status, updated=time.time(), **changes)  # type: ignore[arg-type]
+
+
+def job_to_dict(job: Job) -> dict[str, object]:
+    """Serialize for the journal and the projection (status as its string value)."""
+    return {
+        "id": job.id,
+        "kind": job.kind,
+        "photos": list(job.photos),
+        "low_vram": job.low_vram,
+        "status": job.status.value,
+        "created": job.created,
+        "updated": job.updated,
+        "client_id": job.client_id,
+        "error": job.error,
+        "model": job.model,
+    }
+
+
+def job_from_dict(record: dict[str, object]) -> Job:
+    """Inverse of :func:`job_to_dict`; raises KeyError on a malformed record."""
+    return Job(
+        id=str(record["id"]),
+        kind=str(record["kind"]),
+        photos=tuple(str(p) for p in record["photos"]),  # type: ignore[arg-type]
+        low_vram=bool(record["low_vram"]),
+        status=JobStatus(str(record["status"])),
+        created=float(record["created"]),  # type: ignore[arg-type]
+        updated=float(record["updated"]),  # type: ignore[arg-type]
+        client_id=str(record.get("client_id", "")),
+        error=str(record.get("error", "")),
+        model=record.get("model"),  # type: ignore[arg-type]
+    )

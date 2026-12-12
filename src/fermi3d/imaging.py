@@ -4,7 +4,7 @@ Kept separate from the adapters so the same uprighting and EXIF logic serves eve
 and so a wrong orientation can never silently differ between segmentation and depth.
 
 Example:
-    >>> photo = load_photo(Path("fermi/IMG_20180412_113917151.jpg"), max_side=1536)
+    >>> photo = load_photo(Path("in/dog.jpg"), max_side=1536)
     >>> photo.array.shape[0] <= 1536
     True
 """

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fermi photos -> 3D. Run this once the GPU is free (basalt stopped).
+# Photos -> 3D. Run this once the GPU is free.
 #
 # Why this exists: basalt serves the coding session and holds ~29 GB of the 32 GB GPU, so the
 # agent cannot run GPU work itself. Everything it needs is prepared here, so this script is
@@ -16,7 +16,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 PY=.venv/bin/python
-SOURCE="${FERMI3D_SOURCE:-../fermi}"
+SOURCE="${FERMI3D_SOURCE:-in}"
 OUT="${FERMI3D_OUT:-out}"
 PRESET="${FERMI3D_PRESET:-da3}"
 MAX_SIDE="${FERMI3D_MAX_SIDE:-1536}"
@@ -26,7 +26,7 @@ if [[ ! -x "$PY" ]]; then
   exit 1
 fi
 echo "=============================================================="
-echo " Fermi photo -> 3D"
+echo " Photo -> 3D"
 echo "   source : $SOURCE"
 echo "   output : $OUT"
 echo "   depth  : $PRESET   (longest edge ${MAX_SIDE}px)"

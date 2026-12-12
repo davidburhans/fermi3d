@@ -1,7 +1,8 @@
-# fermi3d — Fermi's photos to 3D models, commercially usable in a game
+# fermi3d — any photo to a textured 3D model, commercially usable
 
-Turns the photographs in `../fermi` into textured 3D models, using only models whose licences
-permit **commercial use of the models themselves** (not merely of their outputs).
+Turns photographs into textured 3D models — from the command line or from a web page where you
+pick the photos yourself — using only models whose licences permit **commercial use of the
+models themselves** (not merely of their outputs).
 
 ## Why this stack
 
@@ -50,18 +51,41 @@ Pixal3D's `NOTICE` was audited component by component — every dependency is pe
 
 ## Running it
 
+### Web app (the easy way)
+
+A local web page where you choose photos, watch jobs queue, and view the results:
+
+```bash
+./setup_pixal3d.sh                      # once: env + weights (~23 GB)
+uv run python -m fermi3d.webapp.server  # serves on http://127.0.0.1:8899/
+```
+
+- Drop one or more photos; **Low-VRAM mode is on by default** (~7 GB peak instead of ~25 GB).
+- **Batch** (default): each photo becomes its own model. Tick **Fuse** to combine several photos
+  into one model via Pixal3D's multi-view path — the photos are placed evenly around the object
+  (first photo = front view), so it works best on shots actually taken walking around the subject.
+- Submitting while the GPU is too busy is **rejected with the exact numbers** (free vs needed MiB),
+  never silently queued; retry from the job table once the card is free.
+- State survives restarts: an append-only fsynced journal records every job event before the
+  projection is written, a corrupt projection is archived and healed from the journal, and jobs
+  left RUNNING by a restart are marked failed on boot so you can retry them.
+- Your browser keeps an outbox of every submit and auto-retries it against the server's
+  idempotent repush endpoint, so a lost response never loses a job.
+
+### Command line
+
 Dependencies are managed with [uv](https://docs.astral.sh/uv/): `pyproject.toml` + `uv.lock`
 pin the core environment, and `./setup.sh` runs `uv sync` against it.
 
 ```bash
 uv sync --extra dev --extra legacy   # or just ./setup.sh, which also fetches weights
-uv run pytest -q                     # 78 CPU-only tests
+uv run pytest -q                     # 116 CPU-only tests
 
 ./setup_da3.sh         # DA3 metric depth (Apache-2.0, the default) — separate env, numpy<2
 ./setup_pixal3d.sh     # Pixal3D: venv, torch cu132, CUDA extensions (~15 min)
 ./setup.sh             # earlier stack: BEN3 + Depth Pro 2 (non-commercial depth)
 
-./run_pixal3d.sh       # the 3D models — needs the GPU free
+./run_pixal3d.sh       # the 3D models — needs the GPU free; photos from in/ (or FERMI3D_SOURCE=dir)
 ./run_all.sh           # BEN3 cut-out + DA3 depth + point cloud/mesh
 ```
 
@@ -275,7 +299,7 @@ output's plausible metric range instead.
 
 ## Verified
 
-- 78 unit tests pass on CPU (`uv run pytest -q`).
+- 116 unit tests pass on CPU (`uv run pytest -q`).
 - Full BEN3 → DA3 → unproject chain ran end to end on CPU on a real Fermi photo: clean cut-out,
   metric depth (median 1.25 m, sky excluded via DA3's own sky mask), point cloud **and** Poisson
   mesh written, and a depth map whose contrast was inspected visually.
@@ -286,32 +310,33 @@ output's plausible metric range instead.
 - The showcase server was checked over HTTP, not just on disk: every asset returns 200 with the
   right MIME type, and ranged requests return 206 with exactly the requested byte count.
 
-## Showcase
+## Web app
 
-`showcase/` is a self-contained gallery: one card per photo, each opening a `model-viewer` stage
-with the model, its source photo overlaid for comparison, and the mesh statistics read back out of
-the binary.
+`showcase/` is the web front end: drop photos, watch the job queue, and view finished models in a
+`model-viewer` stage. The server is `fermi3d.webapp.server`; `showcase/serve.py` is a thin entry
+point over it, and `showcase/serve.sh` runs it under `systemd --user`.
 
 ```bash
 showcase/serve.sh start          # serves on 8899, prints local + LAN URLs
 showcase/serve.sh stop|status|logs
 ```
 
-Rebuild the manifest after regenerating models:
+The layout of the code behind it (all under `src/fermi3d/webapp/`), dependencies pointing inward:
 
-```bash
-uv run python showcase/build_showcase.py
-```
-
-It walks `out/pixal3d/*.glb`, copies each source photo and a thumbnail into the served tree, and
-writes `manifest.json` with per-model triangle/vertex counts, file sizes, bounding-box extent and
-the extensions actually used — all parsed from the GLB, never estimated.
+- `jobs.py` — the domain: immutable `Job` records and the legal transition table.
+- `journal.py` — append-only, fsynced event log; the recovery source of truth.
+- `store.py` — job store: journal-before-mutate writes, corrupt-proof projection.
+- `gpu.py` — free-VRAM probe (port) + `nvidia-smi` adapter; measured gate thresholds.
+- `multiview.py` — synthesizes the posed `transforms.json` the multi-view path needs.
+- `runner.py` — Pixal3D subprocess adapter (port + real impl).
+- `service.py` — orchestration: submit gate, serial worker, post-processing.
+- `http_api.py` — pure request dispatch (testable without sockets).
+- `server.py` — the stdlib HTTP shell wiring it all together.
 
 Two details worth knowing:
 
 - **Port 8080 is dead on this machine.** Something holds it and answers connections with
-  `ECONNREFUSED` even though a listener is bound, so the showcase defaults to 8899. Verified by
-  binding the same server to 8080, 8091 and 8899 in one shot: only 8080 failed.
+  `ECONNREFUSED` even though a listener is bound, so the server defaults to 8899.
 - **The server runs under `systemd --user`.** A plain backgrounded process is reaped when the
   starting shell exits, and the page silently stops responding.
 
@@ -336,16 +361,16 @@ fermi3d/
 ├── run_pixal3d.sh          # serial Pixal3D run, one process per photo
 ├── run_all.sh              # BEN3 + DA3 depth + point cloud/mesh
 ├── src/fermi3d/            # typed pipeline: ports/adapters/pipeline/report/retexture
-├── tests/                  # 78 CPU-only tests
-├── showcase/               # web gallery: build_showcase.py, serve.py, serve.sh
-│   ├── index.html          # model-viewer gallery, photo overlay, mesh stats
-│   ├── build_showcase.py   # GLB → manifest.json + thumbnails + copied sources
-│   ├── serve.py            # HTTP server: glb MIME types, ranged responses
-│   ├── models/             # meshopt+webp compressed GLBs (~7 MB each), generated
-│   ├── full/               # uncompressed GLBs (~33 MB each), generated
-│   ├── core/               # JPEG/PNG-texture GLBs for viewers without WebP, generated
-│   ├── thumbs/ source/     # generated thumbnails and copies of the original photos
+│   └── webapp/             # photo->3D web app: jobs/journal/store/gpu/multiview/
+│                           #   runner/service/http_api/server
+├── tests/                  # 116 CPU-only tests
+├── showcase/               # web front end
+│   ├── index.html          # upload + job queue + model gallery (model-viewer)
+│   ├── serve.py            # thin entry point over fermi3d.webapp.server
+│   ├── serve.sh            # systemd --user start/stop/status/logs
 │   └── vendor/             # model-viewer 3.5.0, vendored so the page works offline
+├── in/                     # default photo folder for the CLI runs (gitignored)
+├── data/                   # webapp state: journal, jobs.json, uploads/, models/ (gitignored)
 ├── colab/grog3d.ipynb      # superseded; kept for reference
 └── weights/                # checkpoints (Pixal3D 18 GB, DA3 1.3 GB), gitignored
 ```

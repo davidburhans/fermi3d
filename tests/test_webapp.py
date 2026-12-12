@@ -1,0 +1,308 @@
+"""Tests for the webapp domain, store durability, gate, multiview and service.
+
+Fakes are named classes (not inline stubs) per project rules. The durability
+tests mirror the 2026-11-06 incident checklist: journal-before-mutate, corrupt
+projection recovery, concurrent writers, and idempotent repush.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+
+import pytest
+
+from fermi3d.webapp.gpu import GpuVramProbe, VramGate
+from fermi3d.webapp.jobs import (
+    ALLOWED_TRANSITIONS,
+    JobStatus,
+    advanced,
+    job_from_dict,
+    job_to_dict,
+    new_job,
+)
+from fermi3d.webapp.multiview import orbit_frames, write_transforms
+from fermi3d.webapp.store import JobStore
+
+from webapp_fakes import ExplodingProbe, FakeProbe, FakeRunner, make_service, tiny_png_bytes
+
+
+# -- jobs domain ----------------------------------------------------------------
+
+
+def test_transition_table_covers_every_status() -> None:
+    assert set(ALLOWED_TRANSITIONS) == set(JobStatus)
+
+
+def test_done_is_terminal() -> None:
+    assert ALLOWED_TRANSITIONS[JobStatus.DONE] == frozenset()
+
+
+def test_illegal_transition_raises_with_values() -> None:
+    job = new_job(kind="single", photos=("a",), low_vram=True)
+    with pytest.raises(ValueError, match="uploaded.*done"):
+        advanced(job, JobStatus.DONE)
+
+
+def test_job_dict_round_trips() -> None:
+    job = new_job(kind="fusion", photos=("a", "b"), low_vram=False, client_id="c1")
+    assert job_from_dict(job_to_dict(job)) == job
+
+
+# -- store durability ------------------------------------------------------------
+
+
+def test_journal_is_written_before_projection(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "d")
+    job, _created = store.submit(kind="single", photos=("t",), low_vram=True)
+    store.transition(job.id, JobStatus.QUEUED)
+    events = [json.loads(line) for line in (tmp_path / "d" / "journal.jsonl").read_text().splitlines()]
+    assert [e["event"] for e in events] == ["job.created", "job.queued"]
+    store.close()
+
+
+def test_corrupt_projection_is_archived_and_healed_from_journal(tmp_path: Path) -> None:
+    data = tmp_path / "d"
+    store = JobStore(data)
+    job, _created = store.submit(kind="single", photos=("t",), low_vram=True)
+    store.transition(job.id, JobStatus.QUEUED)
+    store.close()
+
+    (data / "jobs.json").write_text("{corrupt!!")
+    healed = JobStore(data)
+    assert healed.get(job.id) is not None
+    assert healed.get(job.id).status is JobStatus.QUEUED
+    archives = list(data.glob("jobs.json.corrupt-*"))
+    assert len(archives) == 1, "corrupt file must be archived, never deleted"
+    healed.close()
+
+
+def test_stale_projection_is_healed_by_journal(tmp_path: Path) -> None:
+    """A crash between journal-append and projection-write must not lose the event."""
+    data = tmp_path / "d"
+    store = JobStore(data)
+    job, _created = store.submit(kind="single", photos=("t",), low_vram=True)
+    # Simulate the crash: projection on disk shows UPLOADED, journal has QUEUED.
+    stale = {"version": 1, "jobs": [job_to_dict(job)]}
+    (data / "jobs.json").write_text(json.dumps(stale))
+    store.transition(job.id, JobStatus.QUEUED)
+    store.close()
+
+    # Rewrite the projection to the stale state again, keeping the journal.
+    (data / "jobs.json").write_text(json.dumps(stale))
+    reopened = JobStore(data)
+    assert reopened.get(job.id).status is JobStatus.QUEUED
+    reopened.close()
+
+
+def test_concurrent_submits_all_land(tmp_path: Path) -> None:
+    """N>1 simultaneous writers: every job must exist in journal AND projection."""
+    store = JobStore(tmp_path / "d")
+    errors: list[BaseException] = []
+
+    def writer(index: int) -> None:
+        try:
+            for i in range(5):
+                store.submit(kind="single", photos=(f"t{index}-{i}",), low_vram=True)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=writer, args=(i,)) for i in range(6)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors
+    jobs = store.all_jobs()
+    assert len(jobs) == 30
+    journal_lines = (tmp_path / "d" / "journal.jsonl").read_text().splitlines()
+    assert len(journal_lines) == 30
+    for line in journal_lines:
+        json.loads(line)  # every line well-formed: no interleaved partial writes
+    store.close()
+
+
+def test_submit_is_idempotent_per_client_id(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "d")
+    first, created_first = store.submit(kind="single", photos=("t",), low_vram=True, client_id="abc")
+    again, created_again = store.submit(kind="single", photos=("t",), low_vram=True, client_id="abc")
+    assert created_first and not created_again
+    assert first.id == again.id
+    assert len(store.all_jobs()) == 1
+    store.close()
+
+
+# -- VRAM gate --------------------------------------------------------------------
+
+
+def test_gate_uses_measured_thresholds() -> None:
+    gate = VramGate()
+    assert gate.needed_mib(True) == 9_000
+    assert gate.needed_mib(False) == 27_000
+
+
+def test_gate_rejects_when_vram_short_and_names_numbers() -> None:
+    fits, reason = VramGate().check(FakeProbe(free_mib=1_200), low_vram=True)
+    assert not fits
+    assert "1200 MiB free" in reason and "9 GB needed" in reason
+
+
+def test_gate_rejects_when_probe_explodes() -> None:
+    fits, reason = VramGate().check(ExplodingProbe(), low_vram=True)
+    assert not fits
+    assert "cannot query GPU" in reason
+
+
+def test_gate_accepts_when_vram_sufficient() -> None:
+    fits, _ = VramGate().check(FakeProbe(free_mib=10_000), low_vram=True)
+    assert fits
+
+
+# -- multiview ---------------------------------------------------------------------
+
+
+def test_orbit_first_frame_is_the_canonical_front() -> None:
+    frames = orbit_frames(["a.png", "b.png"])
+    # Upstream requires frame 0 to be exactly the example's front view.
+    assert frames[0]["transform_matrix"][1][3] == pytest.approx(-3.1192049980163574)
+    assert frames[0]["name"] == "azim000"
+
+
+def test_orbit_spaces_views_evenly() -> None:
+    frames = orbit_frames([f"v{i}.png" for i in range(4)])
+    assert [f["name"] for f in frames] == ["azim000", "azim090", "azim180", "azim270"]
+
+
+def test_orbit_rejects_empty() -> None:
+    with pytest.raises(ValueError, match="empty"):
+        orbit_frames([])
+
+
+def test_write_transforms_produces_valid_json(tmp_path: Path) -> None:
+    path = write_transforms(tmp_path / "views", ["a.png", "b.png", "c.png"])
+    payload = json.loads(path.read_text())
+    assert payload["camera_angle_x"] == pytest.approx(0.3490658503988659)
+    assert len(payload["frames"]) == 3
+
+
+# -- service -------------------------------------------------------------------------
+
+
+def test_stage_upload_rejects_non_image(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    with pytest.raises(ValueError, match="not a readable image"):
+        service.stage_upload("x.png", b"definitely not a png")
+
+
+def test_stage_upload_rejects_bad_suffix(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    with pytest.raises(ValueError, match="suffix"):
+        service.stage_upload("x.exe", tiny_png_bytes())
+
+
+def test_stage_upload_rejects_oversize(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    with pytest.raises(ValueError, match="limit is"):
+        service.stage_upload("x.png", b"\x00" * (41 * 1024 * 1024))
+
+
+def test_submit_batch_creates_one_job_per_photo(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    tokens = [service.stage_upload(f"p{i}.png", tiny_png_bytes()) for i in range(3)]
+    jobs = service.submit(tokens=tuple(tokens), mode="batch", low_vram=True)
+    assert len(jobs) == 3
+    assert all(j.kind == "single" and j.status is JobStatus.QUEUED for j in jobs)
+
+
+def test_batch_resubmit_is_idempotent_per_photo(tmp_path: Path) -> None:
+    """Regression: a batch shared one client_id, so all but the first job deduped away.
+
+    Repushing the same batch must yield the same jobs — not one job, not duplicates.
+    """
+    service = make_service(tmp_path)
+    tokens = [service.stage_upload(f"p{i}.png", tiny_png_bytes()) for i in range(2)]
+    first = service.submit(tokens=tuple(tokens), mode="batch", low_vram=True, client_id="c1")
+    again = service.submit(tokens=tuple(tokens), mode="batch", low_vram=True, client_id="c1")
+    assert len(first) == len(again) == 2
+    assert {j.id for j in first} == {j.id for j in again}
+    assert len(service.all_jobs()) == 2
+
+
+def test_submit_fusion_needs_two_photos(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    with pytest.raises(ValueError, match="at least 2"):
+        service.submit(tokens=(token,), mode="fusion", low_vram=True)
+
+
+def test_submit_rejected_when_gpu_busy(tmp_path: Path) -> None:
+    service = make_service(tmp_path, probe=FakeProbe(free_mib=1_000))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    jobs = service.submit(tokens=(token,), mode="batch", low_vram=True)
+    assert jobs[0].status is JobStatus.REJECTED
+    assert "1000 MiB free" in jobs[0].error
+
+
+def test_retry_after_gpu_frees_up(tmp_path: Path) -> None:
+    probe = FakeProbe(free_mib=1_000)
+    service = make_service(tmp_path, probe=probe)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    assert job.status is JobStatus.REJECTED
+
+    probe.free = 30_000
+    retried = service.retry(job.id)
+    assert retried.status is JobStatus.QUEUED
+
+
+def test_worker_runs_job_to_done(tmp_path: Path) -> None:
+    runner = FakeRunner(ok=True)
+    service = make_service(tmp_path, runner=runner)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+
+    service.start_worker(poll_seconds=0.05)
+    try:
+        deadline = threading.Event()
+        for _ in range(100):
+            if service.get_job(job.id).status is JobStatus.DONE:
+                break
+            deadline.wait(0.05)
+        result = service.get_job(job.id)
+        assert result.status is JobStatus.DONE
+        assert result.model is not None
+        assert (tmp_path / "models" / result.model).exists()
+    finally:
+        service.stop_worker()
+    assert runner.calls[0][0] == "single"
+
+
+def test_worker_failure_is_recorded_not_raised(tmp_path: Path) -> None:
+    service = make_service(tmp_path, runner=FakeRunner(ok=False))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+
+    service.start_worker(poll_seconds=0.05)
+    try:
+        for _ in range(100):
+            if service.get_job(job.id).status is JobStatus.FAILED:
+                break
+            threading.Event().wait(0.05)
+        assert service.get_job(job.id).status is JobStatus.FAILED
+        assert "exit 1" in service.get_job(job.id).error
+    finally:
+        service.stop_worker()
+
+
+def test_heal_interrupted_marks_running_as_failed(tmp_path: Path) -> None:
+    store = JobStore(tmp_path / "data")
+    job, _created = store.submit(kind="single", photos=("t",), low_vram=True)
+    store.transition(job.id, JobStatus.QUEUED)
+    store.transition(job.id, JobStatus.RUNNING)
+    store.close()
+
+    service = make_service(tmp_path)
+    assert service.heal_interrupted() == 1
+    assert service.get_job(job.id).status is JobStatus.FAILED
+    assert "restarted" in service.get_job(job.id).error

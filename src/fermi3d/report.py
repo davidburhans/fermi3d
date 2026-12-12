@@ -31,7 +31,7 @@ ARM_DESCRIPTIONS = {
 def write_report(results: Iterable[PhotoResult], path: Path) -> Path:
     """Render the comparison report and write it to ``path``."""
     rows = list(results)
-    sections = ["# Fermi photos → 3D", _summary_table(rows), _per_photo(rows), _caveats(rows)]
+    sections = ["# Photos → 3D", _summary_table(rows), _per_photo(rows), _caveats(rows)]
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n\n".join(sections) + "\n", encoding="utf-8")
     return path

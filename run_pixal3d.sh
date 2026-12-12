@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Fermi photos -> 3D models with Pixal3D, run SERIALLY so only one model occupies the GPU.
+# Photos -> 3D models with Pixal3D, run SERIALLY so only one model occupies the GPU.
 #
 # Why serial and why one process per photo:
 #   Measured peak VRAM on this box (RTX 5090, one photo, 1536 cascade):
@@ -14,7 +14,7 @@
 #   ./run_pixal3d.sh                      # all photos, standard mode, 1536 res, needs ~25 GB free
 #   ./run_pixal3d.sh --low_vram           # ~7 GB peak, fits a 16 GB card, ~29% slower
 #   ./run_pixal3d.sh --fov 0.2            # skip MoGe FOV estimation
-#   FERMI3D_SOURCE=../fermi FERMI3D_OUT=out ./run_pixal3d.sh
+#   FERMI3D_SOURCE=in FERMI3D_OUT=out ./run_pixal3d.sh
 #
 # Flags after this script are forwarded verbatim to vendor/Pixal3D/inference.py.
 set -uo pipefail
@@ -23,7 +23,7 @@ cd "$(dirname "$0")"
 VENV=.venv-pixal3d
 PY="$VENV/bin/python"
 INFER=vendor/Pixal3D/inference.py
-SOURCE="${FERMI3D_SOURCE:-../fermi}"
+SOURCE="${FERMI3D_SOURCE:-in}"
 OUT="${FERMI3D_OUT:-out/pixal3d}"
 # Absolute on purpose: Pixal3D decides local-vs-repo with os.path.exists(f"{path}/pipeline.json"),
 # and a relative path that misses the CWD silently becomes a Hugging Face repo id.

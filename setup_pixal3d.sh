@@ -179,4 +179,4 @@ PYEOF
 
 echo
 echo "Done. Run one photo with:"
-echo "  $VENV/bin/python vendor/Pixal3D/inference.py --image ../fermi/PHOTO.jpg --output out.glb"
+echo "  $VENV/bin/python vendor/Pixal3D/inference.py --image in/PHOTO.jpg --output out.glb"

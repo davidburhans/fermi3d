@@ -1,0 +1,287 @@
+"""Orchestration: upload staging, submit gate, serial GPU worker, post-processing.
+
+Rules encoded here (and why):
+
+- **Submit is gated, work is serial.** Both Pixal3D modes need the card to
+  themselves, so at most one job runs at a time; a submit that cannot fit is
+  accepted as a REJECTED job with a message naming the numbers (the user's
+  choice: reject-with-clear-message, never queue-and-pray).
+- **Journal before mutate.** Every state change goes through JobStore, which
+  appends to the fsynced journal before rewriting the projection.
+- **Readers never crash.** A job left RUNNING by a server restart is healed to
+  FAILED on startup ("server restarted mid-run") so the user can retry instead
+  of waiting on a worker that no longer exists.
+- **Fusion needs poses users don't have.** Multi-view photos are placed on a
+  synthetic orbit (see :mod:`fermi3d.webapp.multiview`); the UI says so.
+
+Example:
+    >>> service = ConversionService(data_dir=Path("data"), ...)   # doctest: +SKIP
+    >>> job = service.submit(tokens=("tok",), mode="batch", low_vram=True)
+"""
+
+from __future__ import annotations
+
+import io
+import shutil
+import threading
+import uuid
+from dataclasses import dataclass
+from pathlib import Path
+
+from PIL import Image, UnidentifiedImageError
+
+from .gpu import GpuVramProbe, VramGate
+from .jobs import KIND_FUSION, KIND_SINGLE, Job, JobStatus
+from .multiview import write_transforms
+from .runner import InferenceRunner, RunResult
+from .store import JobStore
+
+#: Uploads larger than this are refused before touching disk. Phone photos are
+#: 3-8 MB; 40 MB leaves room for RAW-adjacent JPEGs without filling the disk.
+MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+
+_ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
+
+
+@dataclass(frozen=True)
+class ServiceConfig:
+    """Where everything lives. Injected so tests use tmp dirs."""
+
+    data_dir: Path
+    models_dir: Path
+    repo_root: Path
+
+    @property
+    def uploads_dir(self) -> Path:
+        return self.data_dir / "uploads"
+
+
+class ConversionService:
+    """Thread-safe facade: uploads in, jobs queued, GLBs out."""
+
+    def __init__(
+        self,
+        config: ServiceConfig,
+        store: JobStore,
+        probe: GpuVramProbe,
+        runner: InferenceRunner,
+        gate: VramGate | None = None,
+    ) -> None:
+        self._config = config
+        self._store = store
+        self._probe = probe
+        self._runner = runner
+        self._gate = gate or VramGate()
+        self._worker: threading.Thread | None = None
+        self._stop = threading.Event()
+        for directory in (config.uploads_dir, config.models_dir):
+            directory.mkdir(parents=True, exist_ok=True)
+
+    # -- uploads -------------------------------------------------------------
+
+    def stage_upload(self, filename: str, payload: bytes) -> str:
+        """Validate and store one upload; return its token.
+
+        Validation order matters: size before disk, decode before token. A file
+        that is not an image never becomes a job input.
+        """
+        if len(payload) > MAX_UPLOAD_BYTES:
+            raise ValueError(
+                f"upload {filename!r} is {len(payload)} bytes; limit is {MAX_UPLOAD_BYTES}"
+            )
+        suffix = Path(filename).suffix.lower()
+        if suffix not in _ALLOWED_SUFFIXES:
+            raise ValueError(
+                f"upload {filename!r} has suffix {suffix!r}; "
+                f"expected one of {sorted(_ALLOWED_SUFFIXES)}"
+            )
+        try:
+            with Image.open(io.BytesIO(payload)) as image:
+                image.verify()
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ValueError(f"upload {filename!r} is not a readable image: {exc}") from exc
+        token = uuid.uuid4().hex[:16]
+        target = self._config.uploads_dir / f"{token}{suffix}"
+        target.write_bytes(payload)
+        return token
+
+    def upload_path(self, token: str) -> Path:
+        matches = list(self._config.uploads_dir.glob(f"{token}.*"))
+        if not matches:
+            raise KeyError(f"no staged upload for token {token!r}")
+        return matches[0]
+
+    # -- submit ----------------------------------------------------------------
+
+    def submit(self, *, tokens: tuple[str, ...], mode: str, low_vram: bool,
+               client_id: str = "") -> list[Job]:
+        """Accept an upload batch: batch mode -> one job per photo, else one fusion job.
+
+        Each photo's token must already be staged. The VRAM gate runs at submit:
+        a job that cannot fit is created directly in REJECTED with the reason, so
+        the user sees exactly what is missing and can retry later.
+        """
+        if mode not in ("batch", "fusion"):
+            raise ValueError(f"mode {mode!r}; expected 'batch' or 'fusion'")
+        if not tokens:
+            raise ValueError("submit requires at least one photo token")
+        for token in tokens:
+            self.upload_path(token)  # KeyError if unknown
+
+        if mode == "fusion" and len(tokens) < 2:
+            raise ValueError(
+                f"fusion needs at least 2 photos (got {len(tokens)}); "
+                "use batch mode for a single photo"
+            )
+
+        gate_ok, gate_reason = self._gate.check(self._probe, low_vram)
+        jobs: list[Job] = []
+        if mode == "batch":
+            # Idempotency is per JOB, not per submit: without the index suffix every
+            # photo in one batch shares a client_id and all but the first dedupe away.
+            for index, token in enumerate(tokens):
+                per_photo_id = f"{client_id}:{index}" if client_id else ""
+                jobs.append(self._create_job(
+                    KIND_SINGLE, (token,), low_vram, per_photo_id, gate_ok, gate_reason))
+        else:
+            jobs.append(self._create_job(KIND_FUSION, tokens, low_vram, client_id, gate_ok, gate_reason))
+        return jobs
+
+    def _create_job(self, kind: str, photos: tuple[str, ...], low_vram: bool,
+                    client_id: str, gate_ok: bool, gate_reason: str) -> Job:
+        job, created = self._store.submit(
+            kind=kind, photos=photos, low_vram=low_vram, client_id=client_id
+        )
+        if not created:
+            # Idempotent merge (repush/retry after a lost response): the job
+            # exists and its state already reflects an earlier decision.
+            return job
+        if gate_ok:
+            return self._store.transition(job.id, JobStatus.QUEUED)
+        return self._reject(job, gate_reason)
+
+    def _reject(self, job: Job, reason: str) -> Job:
+        """Record a submit-time rejection (UPLOADED -> REJECTED, error carries why)."""
+        return self._store.transition(job.id, JobStatus.REJECTED, error=reason)
+
+    def get_job(self, job_id: str) -> Job | None:
+        """One job by id, or None."""
+        return self._store.get(job_id)
+
+    def all_jobs(self) -> list[Job]:
+        """All jobs, newest first."""
+        return self._store.all_jobs()
+
+    def retry(self, job_id: str) -> Job:
+        """Re-queue a FAILED or REJECTED job, re-running the VRAM gate."""
+        job = self._store.get(job_id)
+        if job is None:
+            raise KeyError(f"unknown job {job_id!r}")
+        if job.status not in (JobStatus.FAILED, JobStatus.REJECTED):
+            raise ValueError(f"job {job_id!r} is {job.status.value}; only failed/rejected can retry")
+        gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
+        queued = self._store.transition(job.id, JobStatus.QUEUED, error="")
+        if not gate_ok:
+            return self._store.transition(queued.id, JobStatus.REJECTED, error=gate_reason)
+        return queued
+
+    # -- worker ------------------------------------------------------------------
+
+    def heal_interrupted(self) -> int:
+        """Mark jobs left RUNNING by a previous server process as FAILED.
+
+        Returns how many were healed. Called once at startup: a RUNNING job with
+        no live worker would otherwise sit forever.
+        """
+        healed = 0
+        for job in self._store.all_jobs():
+            if job.status is JobStatus.RUNNING:
+                self._store.transition(
+                    job.id, JobStatus.FAILED,
+                    error="server restarted mid-run; retry to re-queue",
+                )
+                healed += 1
+        return healed
+
+    def start_worker(self, poll_seconds: float = 2.0) -> None:
+        """Start the serial worker thread. Idempotent."""
+        if self._worker is not None and self._worker.is_alive():
+            return
+        self._stop.clear()
+
+        def loop() -> None:
+            while not self._stop.is_set():
+                job = next(iter(self._store.queued_jobs()), None)
+                if job is None:
+                    self._stop.wait(poll_seconds)
+                    continue
+                self._run_one(job)
+
+        self._worker = threading.Thread(target=loop, name="fermi3d-worker", daemon=True)
+        self._worker.start()
+
+    def stop_worker(self, timeout_seconds: float = 5.0) -> None:
+        self._stop.set()
+        if self._worker is not None:
+            self._worker.join(timeout=timeout_seconds)
+            self._worker = None
+
+    def _run_one(self, job: Job) -> None:
+        """Re-check the gate, run the job, post-process. Never raises."""
+        gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
+        if not gate_ok:
+            self._store.transition(job.id, JobStatus.REJECTED, error=gate_reason)
+            return
+        running = self._store.transition(job.id, JobStatus.RUNNING)
+        try:
+            if running.kind == KIND_SINGLE:
+                result = self._run_single(running)
+            else:
+                result = self._run_fusion(running)
+        except Exception as exc:  # noqa: BLE001 — a worker must survive any job
+            self._store.transition(
+                running.id, JobStatus.FAILED,
+                error=f"internal error: {type(exc).__name__}: {exc}",
+            )
+            return
+        if result.ok and result.output is not None:
+            model_name = self._postprocess(running, result.output)
+            self._store.transition(running.id, JobStatus.DONE, model=model_name, error="")
+        else:
+            self._store.transition(
+                running.id, JobStatus.FAILED,
+                error=f"exit {result.exit_code} after {result.elapsed_seconds:.0f}s\n{result.log_tail}",
+            )
+
+    def _run_single(self, job: Job) -> RunResult:
+        photo = self.upload_path(job.photos[0])
+        output = self._config.models_dir / f"{job.id}.glb"
+        return self._runner.run_single(photo=photo, output=output, low_vram=job.low_vram)
+
+    def _run_fusion(self, job: Job) -> RunResult:
+        views_dir = self._config.data_dir / "views" / job.id
+        names: list[str] = []
+        for index, token in enumerate(job.photos):
+            source = self.upload_path(token)
+            name = f"view{index:02d}{source.suffix}"
+            shutil.copy2(source, views_dir / name)
+            names.append(name)
+        write_transforms(views_dir, names)
+        output = self._config.models_dir / f"{job.id}.glb"
+        return self._runner.run_fusion(views_dir=views_dir, output=output, low_vram=job.low_vram)
+
+    def _postprocess(self, job: Job, glb: Path) -> str:
+        """Rewrite textures to core formats so any viewer can open the result.
+
+        Pixal3D emits WebP textures behind a REQUIRED extension that most viewers
+        reject; retexture is cheap (~0.5 s) and runs in-process here. The raw GLB
+        is kept alongside for tools that do support the extension.
+        """
+        from ..retexture import retexture_to_core_formats
+
+        core_name = f"{job.id}_core.glb"
+        try:
+            retexture_to_core_formats(glb, self._config.models_dir / core_name)
+        except Exception:  # noqa: BLE001 — a failed rewrite must not lose the model
+            return glb.name
+        return core_name

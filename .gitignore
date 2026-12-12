@@ -17,9 +17,12 @@ weights/
 # intentionally vendored model-viewer JS and must stay tracked.
 /vendor/
 
-# --- Pipeline input / output ------------------------------------------------
+# --- Pipeline input / output / webapp state ----------------------------------
 in/
 out/
+# Webapp state: journal, jobs.json, uploads and generated models. All regenerable
+# from the page itself; the journal is the recovery source of truth, never publish it.
+data/
 
 # --- Showcase build artifacts ----------------------------------------------
 # manifest.json, thumbnails, source-photo copies and the GLB trees are all
