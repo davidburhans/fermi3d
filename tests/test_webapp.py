@@ -23,7 +23,6 @@ from fermi3d.webapp.jobs import (
     new_job,
 )
 from fermi3d.webapp.multiview import orbit_frames, write_transforms
-from fermi3d.webapp.runner import RETRY_RESOLUTION
 from fermi3d.webapp.store import JobStore
 from webapp_fakes import (
     CUDA_OOM_LOG,
@@ -160,7 +159,10 @@ def test_submit_is_idempotent_per_client_id(tmp_path: Path) -> None:
 def test_gate_uses_measured_thresholds() -> None:
     gate = VramGate()
     assert gate.needed_mib(True) == 9_000
-    assert gate.needed_mib(False) == 27_000
+    # 29,500 not the 24,730 calibration peak: the 1536 cascade reached >=28,876
+    # MiB on a 1024x1024 PNG (2026-12-11), so the threshold has to clear the worst
+    # input seen, not the one that was measured.
+    assert gate.needed_mib(False) == 29_500
 
 
 def test_gate_rejects_when_vram_short_and_names_numbers() -> None:
@@ -622,42 +624,19 @@ def test_retry_rechecks_the_environment(tmp_path: Path) -> None:
 # -- diagnosing a failed run: stage banners, VRAM at start, and the OOM retry ----
 
 
-def test_oom_run_is_requeued_once_at_a_smaller_cascade(tmp_path: Path) -> None:
-    """An OOMed run gets one retry at RETRY_RESOLUTION instead of failing outright.
+def test_an_oom_fails_loudly_instead_of_being_retried(tmp_path: Path) -> None:
+    """A CUDA OOM must FAIL, name the cause, and run exactly once.
 
-    The VRAM gate admits against ONE measured peak, but sparse-3D memory tracks
-    the input's active-voxel count rather than its pixel count, so a run the gate
-    cleared can still OOM. Observed 2026-12-11: ~29,860 MiB needed against a
-    27,000 MiB threshold.
-
-    The fake fails once and then succeeds, so the retry is observed as a completed
-    job rather than racing the worker back through QUEUED.
+    An automatic retry used to re-queue at --resolution 1024. That silently handed
+    back the 1024 cascade — the low-VRAM quality tier — while the job still said
+    "standard", so the user got a different model than they asked for. Failing
+    loudly keeps the output tier honest: standard mode either runs standard or
+    says it did not.
     """
-    runner = FakeRunner(ok=True, log=CUDA_OOM_LOG, fail_times=1)
-    service = make_service(tmp_path, runner=runner)
-    token = service.stage_upload("p.png", tiny_png_bytes())
-    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
-
-    service.start_worker(poll_seconds=0.05)
-    try:
-        _wait_for(service, job.id, JobStatus.DONE)
-    finally:
-        service.stop_worker()
-
-    finished = service.get_job(job.id)
-    assert finished.status is JobStatus.DONE
-    # First attempt at Pixal3D's default cascade, the retry at the smaller one.
-    assert runner.resolutions == [None, RETRY_RESOLUTION]
-    # The cascade it ended up running at is durable evidence that it retried.
-    assert finished.resolution == RETRY_RESOLUTION
-
-
-def test_a_second_oom_fails_instead_of_looping(tmp_path: Path) -> None:
-    """The retry happens exactly once; a second OOM must not re-queue forever."""
     runner = FakeRunner(ok=False, log=CUDA_OOM_LOG)
     service = make_service(tmp_path, runner=runner)
     token = service.stage_upload("p.png", tiny_png_bytes())
-    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    job = service.submit(tokens=(token,), mode="batch", low_vram=False)[0]
 
     service.start_worker(poll_seconds=0.05)
     try:
@@ -665,14 +644,17 @@ def test_a_second_oom_fails_instead_of_looping(tmp_path: Path) -> None:
     finally:
         service.stop_worker()
 
-    assert service.get_job(job.id).status is JobStatus.FAILED
-    # One attempt at the default cascade, one at the retry cascade — no third.
-    assert runner.resolutions == [None, RETRY_RESOLUTION]
+    failed = service.get_job(job.id)
+    assert failed.status is JobStatus.FAILED
+    # Exactly one invocation: no silent second attempt at a cheaper cascade.
+    assert len(runner.calls) == 1
+    assert failed.error.startswith("ran out of GPU memory in standard (1536 cascade) mode")
+    # The traceback is still attached — naming the cause is not a substitute for it.
+    assert "CUDA out of memory" in failed.error
 
 
-def test_a_non_oom_failure_is_not_retried(tmp_path: Path) -> None:
-    """A genuine error must not be retried at a smaller cascade — that would just
-    waste two runs and hide the real cause."""
+def test_a_non_oom_failure_keeps_its_traceback_verbatim(tmp_path: Path) -> None:
+    """Only OOMs get the VRAM preamble; anything else must not be mislabelled."""
     runner = FakeRunner(ok=False, log="[Inference] boom\nValueError: bad input")
     service = make_service(tmp_path, runner=runner)
     token = service.stage_upload("p.png", tiny_png_bytes())
@@ -684,8 +666,18 @@ def test_a_non_oom_failure_is_not_retried(tmp_path: Path) -> None:
     finally:
         service.stop_worker()
 
-    assert runner.resolutions == [None]
-    assert "ValueError" in service.get_job(job.id).error
+    failed = service.get_job(job.id)
+    assert "ValueError" in failed.error
+    assert "ran out of GPU memory" not in failed.error
+
+
+def test_the_transition_table_has_no_automatic_oom_retry() -> None:
+    """RUNNING is terminal: nothing may re-queue a job the worker already started.
+
+    Guarding the table itself rather than one call site means a future retry cannot
+    be reintroduced by accident.
+    """
+    assert JobStatus.QUEUED not in ALLOWED_TRANSITIONS[JobStatus.RUNNING]
 
 
 def test_vram_free_at_run_start_is_recorded(tmp_path: Path) -> None:
@@ -731,9 +723,9 @@ def test_summarise_log_is_unchanged_when_there_are_no_banners() -> None:
 
 
 def test_old_journal_records_without_the_new_fields_still_load(tmp_path: Path) -> None:
-    """A journal written before vram_free_mib/resolution existed must still replay.
+    """A journal written before vram_free_mib existed must still replay.
 
-    Both fields are optional for exactly this reason; a KeyError on an old record
+    The field is optional for exactly this reason; a KeyError on an old record
     would make the store archive a perfectly good projection.
     """
     legacy = {
@@ -742,24 +734,23 @@ def test_old_journal_records_without_the_new_fields_still_load(tmp_path: Path) -
         "model": "old1.glb",
     }
     assert job_from_dict(legacy).vram_free_mib is None
-    assert job_from_dict(legacy).resolution is None
 
 
-def test_runner_passes_resolution_only_when_asked(tmp_path: Path) -> None:
-    """--resolution is appended only when the service actually lowered the cascade.
+def test_the_runner_never_overrides_the_cascade(tmp_path: Path) -> None:
+    """The service does not pass --resolution, so Pixal3D picks its own default.
 
-    Passing it unconditionally would change what Pixal3D receives for every job,
-    including ones that never OOMed.
+    Pixal3D derives the cascade from --low_vram (1024) or 1536. Overriding it from
+    the service is what produced the silent quality downgrade, so the flag is gone
+    from the argv entirely.
     """
     from fermi3d.webapp.runner import Pixal3DRunner
 
     runner = Pixal3DRunner("/repo")
     photo, out = Path("/x/a.png"), Path("/x/a.glb")
-    default = runner._command_single(photo, out, True, None)
-    lowered = runner._command_single(photo, out, True, RETRY_RESOLUTION)
-
-    assert "--resolution" not in default
-    assert lowered[-2:] == ["--resolution", str(RETRY_RESOLUTION)]
+    for low in (True, False):
+        command = runner._command_single(photo, out, low)
+        assert "--resolution" not in command
+        assert ("--low_vram" in command) is low
 
 
 def test_a_malformed_optional_int_is_rejected_with_its_value(tmp_path: Path) -> None:
@@ -771,7 +762,7 @@ def test_a_malformed_optional_int_is_rejected_with_its_value(tmp_path: Path) -> 
     legacy = {
         "id": "x", "kind": "single", "photos": ["t"], "low_vram": True,
         "status": "done", "created": 1.0, "updated": 2.0,
-        "resolution": "1024",
+        "vram_free_mib": "lots",
     }
     with pytest.raises(ValueError, match="must be an int or null"):
         job_from_dict(legacy)

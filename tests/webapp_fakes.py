@@ -47,24 +47,16 @@ class FakeRunner:
         self.fail_times = fail_times
         self.attempts = 0
         self.calls: list[tuple[str, dict]] = []
-        #: Every resolution the service asked for, in order — this is how the
-        #: retry tests assert "exactly one retry at 1024".
-        self.resolutions: list[int | None] = []
 
     def _record(self, kind: str, target: Path, kwargs: dict) -> None:
         self.calls.append((kind, {"target": target, **kwargs}))
-        self.resolutions.append(kwargs.get("resolution"))
 
-    def run_single(self, *, photo: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult:
-        self._record("single", photo, {"output": output, "low_vram": low_vram,
-                                       "resolution": resolution})
+    def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult:
+        self._record("single", photo, {"output": output, "low_vram": low_vram})
         return self._finish(output)
 
-    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult:
-        self._record("fusion", views_dir, {"output": output, "low_vram": low_vram,
-                                           "resolution": resolution})
+    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult:
+        self._record("fusion", views_dir, {"output": output, "low_vram": low_vram})
         transforms = json.loads((views_dir / "transforms.json").read_text())
         assert len(transforms["frames"]) >= 2
         return self._finish(output)

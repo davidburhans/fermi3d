@@ -24,9 +24,18 @@ class GpuVramProbe(Protocol):
 
 @dataclass(frozen=True)
 class VramGate:
-    """Decide whether a job fits, using measured peaks plus headroom."""
+    """Decide whether a job fits, using measured peaks plus headroom.
 
-    standard_needed_mib: int = 27_000
+    The standard figure is NOT the calibration peak (24,730 MiB) plus a round
+    number. The 1536 cascade's footprint scales with the input's active-voxel
+    count, and the observed spread is wide: 24,730 MiB on the README photo versus
+    >=28,876 MiB on a 1024x1024 PNG that died in the sparse-structure decoder
+    (2026-12-11). 29,500 MiB clears the worst input seen, at the cost of rejecting
+    standard-mode runs whenever more than ~3 GiB of the card is already taken —
+    a clear refusal beats a 2.5-minute run that OOMs near the end.
+    """
+
+    standard_needed_mib: int = 29_500
     low_vram_needed_mib: int = 9_000
 
     def needed_mib(self, low_vram: bool) -> int:

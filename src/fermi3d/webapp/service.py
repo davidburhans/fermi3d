@@ -36,7 +36,7 @@ from PIL import Image, UnidentifiedImageError
 from .gpu import GpuVramProbe, VramGate
 from .jobs import KIND_FUSION, KIND_SINGLE, Job, JobStatus
 from .multiview import write_transforms
-from .runner import RETRY_RESOLUTION, InferenceRunner, RunResult
+from .runner import InferenceRunner, RunResult
 from .store import JobStore
 
 #: Uploads larger than this are refused before touching disk. Phone photos are
@@ -375,44 +375,37 @@ class ConversionService:
         if result.ok and result.output is not None:
             model_name = self._postprocess(running, result.output)
             self._store.transition(running.id, JobStatus.DONE, model=model_name, error="")
-        elif self._should_retry_smaller(running, result):
-            return
         else:
             self._store.transition(
-                running.id, JobStatus.FAILED,
-                error=f"exit {result.exit_code} after {result.elapsed_seconds:.0f}s\n{result.log_tail}",
+                running.id, JobStatus.FAILED, error=self._failure_text(running, result),
             )
 
-    def _should_retry_smaller(self, job: Job, result: RunResult) -> bool:
-        """Re-queue an OOMed run at a smaller cascade; True if that is what happened.
+    def _failure_text(self, job: Job, result: RunResult) -> str:
+        """Why this job failed, naming the cause when the cause is VRAM.
 
-        The VRAM gate admits a run against ONE measured peak, but sparse-3D memory
-        scales with the input's active-voxel count, not its pixel count — so a run
-        the gate cleared can still OOM. Observed 2026-12-11: a job needed ~29,860
-        MiB against a 27,000 MiB threshold and died in the sparse-structure decoder.
-
-        Retries exactly once. ``Job.resolution`` is only ever lowered, from None to
-        RETRY_RESOLUTION, so a second OOM fails instead of looping. The retry is
-        not guaranteed to fit: this buys a second attempt at half the cascade,
-        rather than promising a smaller model.
+        A CUDA OOM is called out explicitly rather than buried in a traceback: the
+        fix is a user decision (tick Low-VRAM mode, or free the card), and the
+        recorded free memory says whether the gate admitted it or something else
+        took the card mid-run. An automatic retry used to sit here; it was removed
+        because it silently downgraded the output to the 1024 cascade.
         """
-        # result.oom comes from the full log, not the tail: the tail is a window.
-        if job.resolution is not None or not result.oom:
-            return False
-        self._store.transition(
-            job.id, JobStatus.QUEUED, resolution=RETRY_RESOLUTION,
-            error=(f"ran out of GPU memory at Pixal3D's default cascade "
-                   f"({self._free_mib()} MiB free when the run started); "
-                   f"retrying once at --resolution {RETRY_RESOLUTION}. "
-                   f"If it fails again, tick Low-VRAM mode."),
+        base = f"exit {result.exit_code} after {result.elapsed_seconds:.0f}s"
+        if not result.oom:
+            return f"{base}\n{result.log_tail}"
+        free = (f"{job.vram_free_mib} MiB was free when the run started"
+                if job.vram_free_mib is not None else "free VRAM was not recorded")
+        mode = "low-VRAM" if job.low_vram else "standard (1536 cascade)"
+        return (
+            f"ran out of GPU memory in {mode} mode ({free}). "
+            "Tick Low-VRAM mode and retry, or free the card "
+            "(nvidia-smi --query-compute-apps=pid,used_memory --format=csv).\n"
+            f"{base}\n{result.log_tail}"
         )
-        return True
 
     def _run_single(self, job: Job) -> RunResult:
         photo = self.upload_path(job.photos[0])
         output = self._config.models_dir / f"{job.id}.glb"
-        return self._runner.run_single(photo=photo, output=output, low_vram=job.low_vram,
-                                       resolution=job.resolution)
+        return self._runner.run_single(photo=photo, output=output, low_vram=job.low_vram)
 
     def _run_fusion(self, job: Job) -> RunResult:
         views_dir = self._config.data_dir / "views" / job.id
@@ -424,8 +417,7 @@ class ConversionService:
             names.append(name)
         write_transforms(views_dir, names)
         output = self._config.models_dir / f"{job.id}.glb"
-        return self._runner.run_fusion(views_dir=views_dir, output=output, low_vram=job.low_vram,
-                                       resolution=job.resolution)
+        return self._runner.run_fusion(views_dir=views_dir, output=output, low_vram=job.low_vram)
 
     def _postprocess(self, job: Job, glb: Path) -> str:
         """Rewrite textures to core formats so any viewer can open the result.

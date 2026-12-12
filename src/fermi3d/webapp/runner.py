@@ -44,18 +44,11 @@ class RunResult:
 
 
 class InferenceRunner(Protocol):
-    """Driven port: turn staged photos into one GLB.
+    """Driven port: turn staged photos into one GLB."""
 
-    ``resolution`` is the sparse-structure cascade. None means Pixal3D's own
-    default (1536); the service lowers it to :data:`RETRY_RESOLUTION` when a run
-    dies of OOM rather than failing outright.
-    """
+    def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult: ...
 
-    def run_single(self, *, photo: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult: ...
-
-    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult: ...
+    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult: ...
 
 
 #: Manual FOV (radians) for single-photo runs. Pixal3D's default FOV path uses
@@ -114,12 +107,6 @@ def is_oom(log: str) -> bool:
     return any(marker in log for marker in _OOM_MARKERS)
 
 
-#: The cascade a run drops to when the default one does not fit. Pixal3D's default
-#: is 1536; 1024 is what --low_vram uses and the value the README recommends when
-#: sampling itself OOMs.
-RETRY_RESOLUTION = 1024
-
-
 class Pixal3DRunner:
     """Adapter around vendor/Pixal3D/inference{,_mv}.py."""
 
@@ -141,13 +128,11 @@ class Pixal3DRunner:
         self._infer_mv = self._root / "vendor" / "Pixal3D" / "inference_mv.py"
         self._capability_cache: dict[str, bool] = {}
 
-    def run_single(self, *, photo: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult:
-        command = self._command_single(photo, output, low_vram, resolution)
+    def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult:
+        command = self._command_single(photo, output, low_vram)
         return self._execute(command, output)
 
-    def _command_single(self, photo: Path, output: Path, low_vram: bool,
-                        resolution: int | None = None) -> list[str]:
+    def _command_single(self, photo: Path, output: Path, low_vram: bool) -> list[str]:
         """Build the inference.py command line. Separate so tests assert on it
         without spawning an interpreter."""
         command = [
@@ -167,12 +152,9 @@ class Pixal3DRunner:
         command += ["--fov", str(fov)]
         if low_vram:
             command.append("--low_vram")
-        if resolution is not None:
-            command += ["--resolution", str(resolution)]
         return command
 
-    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool,
-                   resolution: int | None = None) -> RunResult:
+    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult:
         command = [
             self._python, str(self._infer_mv),
             "--views_dir", str(views_dir),
@@ -181,8 +163,6 @@ class Pixal3DRunner:
         ]
         if low_vram:
             command.append("--low_vram")
-        if resolution is not None:
-            command += ["--resolution", str(resolution)]
         return self._execute(command, output)
 
     def _env(self) -> dict[str, str]:

@@ -138,6 +138,9 @@ nearly 7 GB higher, so the gates use the measured peaks plus headroom, not the d
 Low-VRAM mode uses the `1024` cascade instead of `1536` and a slightly softer base-colour texture,
 but equivalent topology (~926k triangles vs ~924k). **On a 16 GB card, use it.**
 
+The standard peak above is one photo. Across inputs it ranges 24,730 → ≥28,876 MiB, which is why the
+VRAM gate asks for 29,500 MiB rather than the calibration peak plus a small margin.
+
 ## Limitations
 
 Read these before you expect something specific.
@@ -186,17 +189,20 @@ Force it back with `FERMI3D_NO_NAF=0` if a working natten ever appears.
 themselves, so stop whatever holds it (`nvidia-smi --query-compute-apps=pid,used_memory
 --format=csv`) or use `--low_vram`.
 
-**A run that OOMs despite passing the gate.** The gate admits against ONE measured peak, but
-sparse-3D memory scales with the input's *active voxel count*, not its pixel count — so a run the
-gate cleared can still run out. On a CUDA OOM the job is automatically re-queued **once** at
-`--resolution 1024`, with the reason recorded on the job. A second OOM fails rather than looping;
-at that point, tick Low-VRAM mode.
+**A run that OOMs despite passing the gate.** The gate admits against ONE figure, but the 1536
+cascade's footprint scales with the input's *active voxel count*, not its pixel count — observed
+24,730 MiB on the calibration photo versus ≥28,876 MiB on a 1024×1024 PNG. The standard threshold is
+therefore set to 29,500 MiB, above the worst input seen, which means standard mode is refused
+whenever more than ~3 GiB of the card is already taken. That refusal is deliberate: a clear
+"not enough free VRAM" beats a two-and-a-half-minute run that dies near the end. **A job never
+re-runs itself at a smaller cascade** — an automatic retry used to exist and was removed because it
+silently returned the 1024 (low-VRAM) model while the job still said "standard".
 
-**Reading a failure.** Each job records the free VRAM at the moment its run started
-(`vram_free_mib`) and the cascade it ran at (`resolution`), both in `/api/jobs` — that is what
-tells "the gate was wrong" apart from "something else was on the card". The captured log keeps
-Pixal3D's `[Stage]` banners *alongside* the last 40 lines: a torch traceback runs to 40+ lines and
-would otherwise consume the entire tail, discarding the only record of which stage died.
+**Reading a failure.** Each job records the free VRAM at the moment its run started (`vram_free_mib`,
+also in `/api/jobs`) — that is what tells "the gate was wrong" apart from "something else was on the
+card". An OOM is called out in plain language above the traceback, with the fix named. The captured
+log keeps Pixal3D's `[Stage]` banners *alongside* the last 40 lines: a torch traceback runs to 40+
+lines and would otherwise consume the entire tail, discarding the only record of which stage died.
 
 ## Development
 
