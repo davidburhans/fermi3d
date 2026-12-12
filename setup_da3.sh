@@ -29,7 +29,16 @@ uv pip install --python "$PY" torch torchvision --index-url https://download.pyt
 
 echo
 echo "[2/4] DA3 itself (pins numpy<2, which drags numpy down with it)"
-[[ -d "$SRC" ]] || git clone --depth 1 -q https://github.com/ByteDance-Seed/depth-anything-3.git "$SRC"
+# Pinned to the commit this stack was verified against (unpinned clones drift).
+DA3_SHA=3d835ec1a5802d64a8b8b15f817a1ab54809bfe4
+if [[ -d "$SRC/.git" ]]; then
+  head="$(git -C "$SRC" rev-parse HEAD)"
+  if [[ "$head" != "$DA3_SHA" ]]; then
+    echo "  !! $SRC is at ${head:0:10}, expected ${DA3_SHA:0:10}; re-cloning." >&2
+    rm -rf "$SRC"
+  fi
+fi
+[[ -d "$SRC" ]] || { git clone -q https://github.com/ByteDance-Seed/depth-anything-3.git "$SRC" && git -C "$SRC" checkout -q "$DA3_SHA"; }
 uv pip install --python "$PY" "$SRC" || echo "  !! DA3 install reported an error; continuing"
 
 echo

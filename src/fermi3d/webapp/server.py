@@ -92,6 +92,7 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
 
     service: ConversionService  # injected via build_handler's closure class
     models_dir: Path
+    doctor_results: list = []   # boot-time doctor verdicts, served at /api/health
 
     def do_GET(self) -> None:  # noqa: N802 — stdlib naming
         path = unquote(self.path.split("?", 1)[0])
@@ -148,7 +149,8 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
 
     def _send_api(self, method: str, path: str, body: bytes = b"",
                   headers: dict[str, str] | None = None) -> None:
-        result = dispatch(method, path, self.service, body, headers)
+        result = dispatch(method, path, self.service, body, headers,
+                          context={"doctor": self.doctor_results})
         payload = json.dumps(result.body).encode("utf-8")
         self.send_response(result.status)
         self.send_header("Content-Type", "application/json")
@@ -206,7 +208,7 @@ class _WebappHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def build_handler(static_dir: Path, service: ConversionService,
-                  models_dir: Path) -> type[http.server.BaseHTTPRequestHandler]:
+                  models_dir: Path, doctor_results: list | None = None) -> type[http.server.BaseHTTPRequestHandler]:
     """Return a handler class bound to the static dir, service and models dir."""
     for extension, mime in EXTRA_TYPES.items():
         mimetypes.add_type(mime, extension)
@@ -216,6 +218,7 @@ def build_handler(static_dir: Path, service: ConversionService,
 
     Bound.service = service  # type: ignore[attr-defined]
     Bound.models_dir = models_dir  # type: ignore[attr-defined]
+    Bound.doctor_results = doctor_results or []  # type: ignore[attr-defined]
     return functools.partial(Bound, directory=str(static_dir))  # type: ignore[return-value]
 
 
@@ -277,9 +280,21 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = args.repo_root.resolve()
     service = make_service(repo_root, args.data_dir)
+
+    # Environment preflight: log every verdict at boot so a broken machine is
+    # obvious before anyone clicks Convert, and serve them at /api/health.
+    from .doctor import run_doctor
+
+    doctor_results = run_doctor(repo_root)
+    for check in doctor_results:
+        marker = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}[check.level]
+        print(f"  [{marker}] {check.name}: {check.message}", flush=True)
+        if check.fix:
+            print(f"         fix: {check.fix}", flush=True)
+
     models_dir = (args.data_dir or repo_root / "data") / "models"
     port = resolve_port(args.host, args.port)
-    handler = build_handler(args.static_dir.resolve(), service, models_dir)
+    handler = build_handler(args.static_dir.resolve(), service, models_dir, doctor_results)
     httpd = http.server.ThreadingHTTPServer((args.host, port), handler)
     print(f"fermi3d webapp serving {args.static_dir}", flush=True)
     print(f"  http://0.0.0.0:{port}/  (bound to {args.host})", flush=True)

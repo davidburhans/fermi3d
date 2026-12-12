@@ -49,6 +49,10 @@
             color: #ffd7d7; padding: 10px 24px; font-size: 14px; }
   #banner.show { display: block; }
   #banner button { margin-left: 10px; }
+  #healthBanner { display: none; position: sticky; top: 0; z-index: 40;
+    background: #4a3a1d; border-bottom: 1px solid var(--wait); color: #ffe9b3;
+    padding: 8px 24px; font-size: 13px; }
+  #healthBanner.soft { background: #2a3140; border-bottom-color: var(--accent); color: #cfe3ea; }
   table { width: 100%; border-collapse: collapse; font-size: 14px; }
   th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
   th { color: var(--muted); font-weight: 500; }
@@ -76,6 +80,7 @@
 </style>
 </head>
 <body>
+<div id="healthBanner" style="display:none"></div>
 <div id="banner"><span id="bannerText"></span><button onclick="retryOutbox()">retry now</button></div>
 <header>
   <h1>fermi3d</h1>
@@ -287,14 +292,30 @@ async function refreshJobs() {
   try {
     const res = await fetch('/api/jobs');
     const body = await res.json();
-    renderJobs(body.jobs || []);
-    renderGallery(body.jobs || []);
+    const jobs = body.jobs || [];
+    renderJobs(jobs);
+    renderGallery(jobs);
   } catch { /* offline: banner already covers submit failures; keep last render */ }
+}
+
+// Render-skip signatures. The poll runs every 2.5 s; rebuilding the DOM on
+// every poll destroyed each <model-viewer> and reset its camera — the reported
+// "flickering / resetting every second or two". Nothing is re-rendered unless
+// its content actually changed. `elapsed` is excluded from the job signature
+// (it ticks every second while running) and updated in place instead.
+let lastJobsSig = '';
+
+function jobsSignature(jobs) {
+  return JSON.stringify(jobs.map(j =>
+    [j.id, j.status, j.error, j.model, j.kind, j.low_vram, j.photos.length, j.created]));
 }
 
 function renderJobs(jobs) {
   const area = $('jobsArea');
   $('jobCount').textContent = jobs.length ? `(${jobs.length})` : '';
+  const sig = jobsSignature(jobs);
+  if (sig === lastJobsSig) { updateElapsed(jobs); return; }
+  lastJobsSig = sig;
   if (jobs.length === 0) { area.innerHTML = '<div class="empty">No jobs yet.</div>'; return; }
   const rows = jobs.map(j => {
     const when = new Date(j.created * 1000).toLocaleTimeString();
@@ -305,7 +326,7 @@ function renderJobs(jobs) {
       <td>${when}</td>
       <td>${j.kind === 'fusion' ? `fusion (${photos} views)` : `single`}</td>
       <td><span class="status ${j.status}">${j.status}</span>${
-        j.status === 'running' ? ` <span class="hint">${j.elapsed}s</span>` : ''}</td>
+        j.status === 'running' ? ` <span class="hint" data-elapsed="${j.id}">${j.elapsed}s</span>` : ''}</td>
       <td>${j.low_vram ? 'low-VRAM' : 'standard'}</td>
       <td>${j.error ? `<div class="err">${escapeHtml(j.error)}</div>` : ''}
           ${canRetry ? `<button onclick="retryJob('${j.id}')">retry</button>` : ''}
@@ -315,6 +336,15 @@ function renderJobs(jobs) {
   }).join('');
   area.innerHTML = `<table><thead><tr><th>time</th><th>kind</th><th>status</th>
     <th>mode</th><th></th></tr></thead><tbody>${rows}</tbody></table>`;
+  updateElapsed(jobs);
+}
+
+function updateElapsed(jobs) {
+  for (const j of jobs) {
+    if (j.status !== 'running') continue;
+    const el = document.querySelector(`[data-elapsed="${j.id}"]`);
+    if (el) el.textContent = `${j.elapsed}s`;
+  }
 }
 
 window.retryJob = async function retryJob(id) {
@@ -354,21 +384,89 @@ window.deleteJob = async function deleteJob(id) {
 function renderGallery(jobs) {
   const done = jobs.filter(j => j.status === 'done' && j.model);
   $('galleryEmpty').style.display = done.length ? 'none' : 'block';
-  $('gallery').innerHTML = done.map(j => `
-    <div class="card">
+  const gallery = $('gallery');
+  const seen = new Set(done.map(j => j.id));
+  // Deletions FIRST, so the placement pass below sees the final sibling
+  // structure and never moves a card that is already where it belongs.
+  for (const [id, entry] of [...galleryCards]) {
+    if (!seen.has(id)) { entry.el.remove(); galleryCards.delete(id); }
+  }
+  let anchor = null; // the card that must sit immediately before the next one
+  for (const j of done) {
+    let entry = galleryCards.get(j.id);
+    if (!entry || entry.model !== j.model) {
+      // New job, or its model file changed: build the card once.
+      if (entry) { entry.el.remove(); galleryCards.delete(j.id); }
+      entry = {model: j.model, el: makeCard(j)};
+      galleryCards.set(j.id, entry);
+    }
+    // NEVER touch an attached node that is already in place. appendChild and
+    // insertBefore on an attached node DETACH+REATTACH it, which re-fires
+    // model-viewer's connected/disconnected callbacks and resets its camera —
+    // the "preview resets every few seconds" bug (2026-11-11, second round:
+    // persisting elements was not enough, the per-poll appendChild move was
+    // still firing every 2.5 s). Placement only happens when the position is
+    // actually wrong.
+    const inPlace = entry.el.parentNode === gallery &&
+                    entry.el.previousElementSibling === anchor;
+    if (!inPlace) {
+      const ref = anchor ? anchor.nextElementSibling : gallery.firstElementChild;
+      gallery.insertBefore(entry.el, ref);
+    }
+    anchor = entry.el;
+  }
+}
+
+const galleryCards = new Map(); // job id -> {model, el}
+
+function makeCard(j) {
+  const card = document.createElement('div');
+  card.className = 'card';
+  card.innerHTML = `
       <model-viewer src="/models/${j.model}" camera-controls auto-rotate
         shadow-intensity="1" exposure="1" environment-image="neutral"></model-viewer>
       <div class="meta">
         <span>${j.kind === 'fusion' ? `fusion · ${j.photos.length} views` : 'single photo'}</span>
         <span><a href="/models/${j.model}" download>download GLB</a>
           · <a href="#" onclick="deleteJob('${j.id}');return false">delete</a></span>
-      </div>
-    </div>`).join('');
+      </div>`;
+  return card;
 }
 
 function escapeHtml(s) {
   return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 }
+
+// ---- environment health banner (doctor runs at server boot; /api/health serves it)
+
+async function refreshHealth() {
+  try {
+    const res = await fetch('/api/health');
+    if (!res.ok) return;
+    const { checks } = await res.json();
+    const fails = checks.filter(c => c.level === 'fail');
+    const warns = checks.filter(c => c.level === 'warn');
+    if (fails.length === 0 && warns.length === 0) { hideHealthBanner(); return; }
+    if (fails.length > 0) {
+      showBanner('Environment not ready: ' + fails.map(f => f.name).join(', ') +
+                 ' — ' + (fails[0].fix || fails[0].message));
+    } else {
+      showBanner('Warnings: ' + warns.map(w => w.name).join(', ') +
+                 ' — ' + warns[0].message, true);
+    }
+  } catch { /* health is advisory; never block the page on it */ }
+}
+
+function showBanner(text, soft = false) {
+  const el = $('healthBanner');
+  el.textContent = text;
+  el.className = soft ? 'soft' : '';
+  el.style.display = 'block';
+}
+function hideHealthBanner() { $('healthBanner').style.display = 'none'; }
+
+setInterval(refreshHealth, 30_000);
+refreshHealth();
 
 setInterval(refreshJobs, 2500);
 refreshJobs();

@@ -1,0 +1,163 @@
+diff --git a/inference.py b/inference.py
+index 4fe1c44..2ac56c4 100644
+--- a/inference.py
++++ b/inference.py
+@@ -23,6 +23,15 @@ import o_voxel
+ MOGE_MODEL_NAME = "Ruicheng/moge-2-vitl"
+ MODEL_PATH = "TencentARC/Pixal3D"
+ 
++# NAF upsamples DINOv3 features before projecting them into 3D, which sharpens detail but pulls
++# in the `natten` CUDA extension. natten ships no prebuilt wheels and its Blackwell support lists
++# SM100/SM103 rather than the RTX 5090's SM120, so the build may not succeed here.
++#
++# Set FERMI3D_NO_NAF=1 to skip it. _load_naf() is guarded by `if self.use_naf_upsample:`, so the
++# flag removes the dependency entirely rather than papering over an import error. Expect somewhat
++# softer high-resolution detail; the geometry pipeline is unchanged.
++_NO_NAF = os.environ.get("FERMI3D_NO_NAF", "0") == "1"
++
+ IMAGE_COND_CONFIGS = {
+     "ss": {
+         "model_name": "camenduru/dinov3-vitl16-pretrain-lvd1689m",
+@@ -33,21 +42,21 @@ IMAGE_COND_CONFIGS = {
+         "model_name": "camenduru/dinov3-vitl16-pretrain-lvd1689m",
+         "image_size": 512,
+         "grid_resolution": 32,
+-        "use_naf_upsample": True,
++        "use_naf_upsample": not _NO_NAF,
+         "naf_target_size": 512,
+     },
+     "shape_1024": {
+         "model_name": "camenduru/dinov3-vitl16-pretrain-lvd1689m",
+         "image_size": 1024,
+         "grid_resolution": 64,
+-        "use_naf_upsample": True,
++        "use_naf_upsample": not _NO_NAF,
+         "naf_target_size": 512,
+     },
+     "tex_1024": {
+         "model_name": "camenduru/dinov3-vitl16-pretrain-lvd1689m",
+         "image_size": 1024,
+         "grid_resolution": 64,
+-        "use_naf_upsample": True,
++        "use_naf_upsample": not _NO_NAF,
+         "naf_target_size": 1024,
+     },
+ }
+diff --git a/pixal3d/modules/sparse/attention/proj_attention.py b/pixal3d/modules/sparse/attention/proj_attention.py
+index e29a03e..76ffc67 100644
+--- a/pixal3d/modules/sparse/attention/proj_attention.py
++++ b/pixal3d/modules/sparse/attention/proj_attention.py
+@@ -14,6 +14,43 @@ import torch.nn as nn
+ from ..basic import SparseTensor, VarLenTensor
+ 
+ 
++def _pad_to_proj_in(width: int, want: int) -> int:
++    """Zero-pad projected features when NAF upsampling is unavailable.
++
++    The shape and texture denoisers were trained with NAF enabled, so their
++    proj_linear expects embed_dim*2 (2048 for DINOv3 ViT-L). With natten absent we
++    cannot build the upsampler, and the extractor emits embed_dim (1024). Padding the
++    input with zeros is equivalent to zeroing the high-resolution half of the weight,
++    so the projection stays valid and only the NAF contribution is dropped.
++
++    Returns how many zeros to append; 0 when widths already agree or the checkpoint is
++    narrower than the input, which must not be silently truncated.
++    """
++    if width == want or width > want:
++        return 0
++    return want - width
++
++
++def _pad_feats(feats: torch.Tensor, linear: nn.Linear) -> torch.Tensor:
++    """Append zeros so feats match linear's in_features.
++
++    Example: a [N, 1024] DINOv3 feature map feeding a [1536, 2048] proj_linear becomes
++    [N, 2048]. Raises rather than truncating, since a wider-than-expected input means the
++    wrong feature extractor is wired up and silence would hide it.
++    """
++    want = linear.in_features
++    pad = _pad_to_proj_in(feats.shape[-1], want)
++    if pad == 0:
++        if feats.shape[-1] > want:
++            raise ValueError(
++                f"projection input too wide: got {feats.shape[-1]} channels, "
++                f"proj_linear expects {want}"
++            )
++        return feats
++    zeros = feats.new_zeros((*feats.shape[:-1], pad))
++    return torch.cat([feats, zeros], dim=-1)
++
++
+ class SparseProjectAttention(nn.Module):
+     """
+     Sparse Projection-based Attention Module with per-block proj_linear.
+@@ -38,10 +75,10 @@ class SparseProjectAttention(nn.Module):
+         global_out = self.cross_attn_block(x, global_context)
+         
+         if isinstance(proj_context, SparseTensor):
+-            proj_feats = self.proj_linear(proj_context.feats)
++            proj_feats = self.proj_linear(_pad_feats(proj_context.feats, self.proj_linear))
+             combined_feats = proj_feats + global_out.feats
+         else:
+-            proj_feats = self.proj_linear(proj_context)
++            proj_feats = self.proj_linear(_pad_feats(proj_context, self.proj_linear))
+             combined_feats = proj_feats + global_out.feats
+         
+         return global_out.replace(combined_feats)
+@@ -90,10 +127,10 @@ class SparseGatedProjectAttention(nn.Module):
+ 
+         global_out = self.cross_attn_block(x, global_context)
+ 
+-        fused = self.proj_linear(torch.cat([
++        fused = self.proj_linear(_pad_feats(torch.cat([
+             self._get_feats(proj_semantic),
+             self._get_feats(proj_color),
+-        ], dim=-1))
++        ], dim=-1), self.proj_linear))
+         combined_feats = fused + global_out.feats
+ 
+         return global_out.replace(combined_feats)
+diff --git a/pixal3d/pipelines/pixal3d_image_to_3d.py b/pixal3d/pipelines/pixal3d_image_to_3d.py
+index 7129482..b3fa9df 100644
+--- a/pixal3d/pipelines/pixal3d_image_to_3d.py
++++ b/pixal3d/pipelines/pixal3d_image_to_3d.py
+@@ -590,6 +590,7 @@ class Pixal3DImageTo3DPipeline(Pipeline):
+         tex_voxels = self.decode_tex_slat(tex_slat, subs)
+         out_mesh = []
+         torch.cuda.synchronize()
++        self._release_cond_and_flow_models()
+         for m, v in zip(meshes, tex_voxels):
+             m.fill_holes()
+             out_mesh.append(
+@@ -605,6 +606,31 @@ class Pixal3DImageTo3DPipeline(Pipeline):
+             )
+         return out_mesh
+     
++    def _release_cond_and_flow_models(self) -> None:
++        """Move conditioning and flow models off the GPU before mesh extraction.
++
++        fill_holes() clones vertices and faces onto the device and builds a CuMesh, which
++        needs contiguous headroom. By this point the four DINOv3 extractors and the three
++        1.3B flow models have served their last purpose but are still resident, and the
++        decoders have already run. Without this, mesh extraction OOMs on a 32 GB card even
++        though sampling succeeded.
++
++        Callers that intend to reuse the pipeline for another image must move the models
++        back; the batch runner uses one process per image, so that does not apply here.
++        """
++        cond_attrs = (
++            'image_cond_model_ss', 'image_cond_model_shape_512',
++            'image_cond_model_shape_1024', 'image_cond_model_tex_1024',
++        )
++        for attr in cond_attrs:
++            model = getattr(self, attr, None)
++            if model is not None:
++                setattr(self, attr, model.cpu())
++        for name in list(self.models):
++            if 'flow_model' in name or 'sampler' in name:
++                self.models[name].cpu()
++        torch.cuda.empty_cache()
++
+     @torch.no_grad()
+     def run(
+         self,

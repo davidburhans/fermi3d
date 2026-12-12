@@ -25,21 +25,52 @@ cd "$(dirname "$0")"
 VENV=.venv-pixal3d
 PY="$VENV/bin/python"
 export CUDA_HOME="${CUDA_HOME:-/opt/cuda}"
-# Blackwell. Without this the extensions build for the wrong arch or every arch at once.
-export TORCH_CUDA_ARCH_LIST="12.0"
+
+# Build the CUDA extensions for THIS machine's GPU. The old hardcoded "12.0"
+# only worked on Blackwell (RTX 5090); on any other card the extensions would
+# carry no kernels for it and every run would die at first launch. Override
+# with FERMI3D_CUDA_ARCH (e.g. FERMI3D_CUDA_ARCH=8.9) when nvidia-smi is absent.
+if [[ -z "${FERMI3D_CUDA_ARCH:-}" ]]; then
+  FERMI3D_CUDA_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' ')"
+fi
+if [[ -z "$FERMI3D_CUDA_ARCH" ]]; then
+  echo "setup_pixal3d.sh: cannot detect GPU compute capability (nvidia-smi missing?)." >&2
+  echo "  Set it explicitly: FERMI3D_CUDA_ARCH=8.9 ./setup_pixal3d.sh" >&2
+  exit 1
+fi
+export TORCH_CUDA_ARCH_LIST="$FERMI3D_CUDA_ARCH"
 export MAX_JOBS="${MAX_JOBS:-8}"
 
+# torch's cpp_extension HARD-FAILS when nvcc's major differs from torch's CUDA
+# major; the cu132 index below is chosen for a CUDA 13.x toolkit. Warn loudly
+# instead of letting eight build steps fail one by one.
+NVCC_VERSION="$("$CUDA_HOME/bin/nvcc" --version 2>/dev/null | tail -1 | awk '{print $5}')"
+NVCC_MAJOR="${NVCC_VERSION%%.*}"
+if [[ -n "$NVCC_MAJOR" && "$NVCC_MAJOR" != "13" ]]; then
+  echo "WARNING: $CUDA_HOME/bin/nvcc is CUDA $NVCC_VERSION but the torch cu132 build" >&2
+  echo "         expects major 13. The extension builds below will fail on a major" >&2
+  echo "         mismatch. Install a CUDA 13.x toolkit or point CUDA_HOME at one." >&2
+fi
+
 echo "=============================================================="
-echo " Pixal3D environment (RTX 5090 / sm_120)"
-echo "   CUDA_HOME : $CUDA_HOME ($($CUDA_HOME/bin/nvcc --version 2>/dev/null | tail -1 | awk '{print $5}')')"
+echo " Pixal3D environment"
+echo "   GPU       : $(nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | head -1 || echo 'unknown')"
+echo "   CUDA_HOME : $CUDA_HOME (${NVCC_VERSION:-no nvcc})"
 echo "   arch list : $TORCH_CUDA_ARCH_LIST"
 echo "=============================================================="
 
 echo
-echo "[1/8] virtualenv + torch cu132 (major 13 matches the system nvcc 13.5)"
+echo "[1/8] virtualenv + torch cu132 (major 13 matches a CUDA 13.x system nvcc)"
 [[ -d "$VENV" ]] || uv venv --python 3.11 "$VENV"
 uv pip install --python "$PY" torch torchvision --index-url https://download.pytorch.org/whl/cu132
-"$PY" -c "import torch; a=' '.join(torch.cuda.get_arch_list()); print('  torch', torch.__version__, '| cuda', torch.version.cuda, '| sm_120:', 'sm_120' in a)"
+"$PY" - "$TORCH_CUDA_ARCH_LIST" <<'PYEOF'
+import sys, torch
+arch = "sm_" + sys.argv[1].replace(".", "")
+available = " ".join(torch.cuda.get_arch_list())
+print(f"  torch {torch.__version__} | cuda {torch.version.cuda} | {arch} kernels: {arch in available}")
+if arch not in available:
+    print(f"  !! this torch build has no {arch} kernels; pick a matching --index-url wheel", file=sys.stderr)
+PYEOF
 
 echo
 echo "[2/8] TRELLIS.2 basic dependencies (sudo apt step skipped — jpeglib.h present)"
@@ -86,16 +117,66 @@ patch_cxx_standard () {
   fi
 }
 
-for repo in "NVlabs/nvdiffrast:v0.4.0" "JeffreyXiang/CuMesh:main" "JeffreyXiang/FlexGEMM:main"; do
-  name="${repo%%:*}"; ref="${repo##*:}"
-  dir="vendor/$(basename "$name")"
-  # --recursive matters: CuMesh vendors cubvh and xatlas as submodules, and a plain shallow
-  # clone leaves third_party/ empty, failing with "api_gpu.cu ... missing and no known rule".
-  [[ -d "$dir" ]] || git clone -q --recursive -b "$ref" --depth 1 "https://github.com/$name.git" "$dir" || true
+# Vendor repos are cloned at the EXACT commits this setup was verified against.
+# Unpinned branch clones drift, and the pinned dependency versions later in this
+# script were chosen against these HEADs. Pixal3D and TRELLIS.2 were previously
+# MISSING from this script entirely (cloned by hand during development), so a
+# fresh machine could not build at all.
+declare -A VENDOR_PINS=(
+  [Pixal3D]="TencentARC/Pixal3D f7cf38429b0bd264f1995f0f8743a88b1c728b94"
+  [TRELLIS.2]="microsoft/TRELLIS.2 75fbf0183001ed9876c8dbb35de6b68552ee08bd"
+  [nvdiffrast]="NVlabs/nvdiffrast 253ac4fcea7de5f396371124af597e6cc957bfae"
+  [CuMesh]="JeffreyXiang/CuMesh 12289e1062f0603f2f0d0771b02e1395d247f26f"
+  [FlexGEMM]="JeffreyXiang/FlexGEMM 6dd94a859c26ee8246888502eada3dd8ad85532e"
+)
+
+clone_pinned () {
+  local name="$1" repo="$2" sha="$3" dir="vendor/$1"
+  if [[ -d "$dir/.git" ]]; then
+    local head; head="$(git -C "$dir" rev-parse HEAD)"
+    if [[ "$head" == "$sha" ]]; then
+      echo "  ok: vendor/$name at pinned ${sha:0:10}"
+      return 0
+    fi
+    echo "  !! vendor/$name is at ${head:0:10}, expected ${sha:0:10} (drift or manual edit)." >&2
+    echo "     Re-cloning at the pinned commit; local changes in it are lost." >&2
+    rm -rf "$dir"
+  fi
+  # --recursive: CuMesh vendors cubvh/xatlas and TRELLIS.2 vendors Eigen as
+  # submodules; a plain clone leaves them empty and the C++ builds die on
+  # missing headers.
+  git clone -q --recursive "https://github.com/$repo.git" "$dir"
+  git -C "$dir" checkout -q "$sha"
+  git -C "$dir" submodule update --init --recursive -q || echo "  !! $name submodule init FAILED" >&2
+  echo "  cloned vendor/$name at ${sha:0:10}"
+}
+
+mkdir -p vendor
+for name in Pixal3D TRELLIS.2 nvdiffrast CuMesh FlexGEMM; do
+  read -r repo sha <<< "${VENDOR_PINS[$name]}"
+  clone_pinned "$name" "$repo" "$sha"
 done
-# TRELLIS.2 vendors Eigen as a submodule under o-voxel/third_party/eigen. A plain clone leaves
-# it empty and o-voxel's C++ sources die with "fatal error: Eigen/Dense: No such file".
-git -C vendor/TRELLIS.2 submodule update --init --recursive -q || echo "  !! eigen submodule FAILED"
+
+# Apply the fermi3d source fixes to Pixal3D, idempotently. Without these three
+# patches: NAF-off dies on a feature-width mismatch (proj_linear expects 2048
+# channels, the extractor emits 1024) and mesh extraction OOMs even on 32 GB
+# cards. See the comments inside patches/pixal3d.patch for the full reasons.
+apply_vendor_patch () {
+  local patch="$1" dir="$2"
+  if git -C "$dir" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "  ok: $(basename "$patch") already applied in $dir"
+    return 0
+  fi
+  if git -C "$dir" apply --check "$patch" 2>/dev/null; then
+    git -C "$dir" apply "$patch"
+    echo "  applied $(basename "$patch") to $dir"
+    return 0
+  fi
+  echo "  !! $patch does not apply cleanly to $dir (upstream drift?)." >&2
+  echo "     Inspect with: git -C $dir apply --check -v $patch" >&2
+  return 1
+}
+apply_vendor_patch "$PWD/patches/pixal3d.patch" vendor/Pixal3D
 
 patch_cxx_standard "vendor/TRELLIS.2/o-voxel/setup.py"
 patch_cxx_standard "vendor/CuMesh/setup.py"

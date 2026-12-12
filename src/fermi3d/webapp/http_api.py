@@ -58,11 +58,17 @@ def job_json(job: Job) -> dict[str, Any]:
 
 
 def dispatch(method: str, path: str, service: ConversionService,
-             body: bytes = b"", headers: dict[str, str] | None = None) -> ApiResult:
-    """Route one request. Never raises: every failure is an ApiResult."""
+             body: bytes = b"", headers: dict[str, str] | None = None,
+             context: dict[str, object] | None = None) -> ApiResult:
+    """Route one request. Never raises: every failure is an ApiResult.
+
+    ``context`` carries server-injected read-only data (currently the boot-time
+    doctor results under "doctor") so pure dispatch can answer /api/health
+    without importing the server.
+    """
     headers = headers or {}
     try:
-        return _dispatch(method, path, service, body, headers)
+        return _dispatch(method, path, service, body, headers, context or {})
     except ValueError as exc:
         return ApiResult(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
     except KeyError as exc:
@@ -73,7 +79,10 @@ def dispatch(method: str, path: str, service: ConversionService,
 
 
 def _dispatch(method: str, path: str, service: ConversionService,
-              body: bytes, headers: dict[str, str]) -> ApiResult:
+              body: bytes, headers: dict[str, str], context: dict[str, object]) -> ApiResult:
+    if path == "/api/health" and method == "GET":
+        doctor = context.get("doctor", [])
+        return ApiResult(HTTPStatus.OK, {"checks": [c.to_dict() for c in doctor]})
     if path == "/api/upload" and method == "POST":
         return _upload(service, body, headers)
     if path == "/api/jobs" and method == "POST":

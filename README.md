@@ -380,6 +380,42 @@ fermi3d/
 - **grog3d** (facebook/grog3d) needs ≥48 GB of VRAM *and* is FAIR Noncommercial — disqualified on
   licence as well as hardware. `colab/grog3d.ipynb` is kept for reference only.
 
+## Running on another machine
+
+The stack was proven on one box (RTX 5090, CUDA 13.5, Linux). What generalizes and
+what doesn't:
+
+**Reproducible by design**
+
+- Every vendor repo is cloned at an exact pinned commit (`setup_pixal3d.sh`,
+  `setup.sh`, `setup_da3.sh`), and the fermi3d source fixes to Pixal3D live in
+  `patches/pixal3d.patch`, applied idempotently by setup. They are NOT upstream —
+  without them NAF-off crashes on a feature-width mismatch and mesh extraction
+  OOMs even on 32 GB cards.
+- The server runs an environment **doctor** at boot (also at `/api/health`, and
+  banner-ed in the UI): venv, vendor sources, patch state, weights, rembg licence,
+  free VRAM vs the measured gates, torch arch kernels for *this* GPU, natten.
+  A broken machine gets a diagnosis with fix commands before anyone clicks Convert.
+- CUDA extension arch is auto-detected from the GPU (`nvidia-smi` compute_cap,
+  override with `FERMI3D_CUDA_ARCH`); the old hardcoded sm_120 only worked on a 5090.
+
+**Machine-dependent — expect to adapt**
+
+- **CUDA toolkit major must match the torch wheel major.** The cu132 index is
+  chosen for a CUDA 13.x system nvcc; torch hard-fails extension builds on a
+  major mismatch. On a CUDA 12.x box, install a 13.x toolkit or change the index
+  in `setup_pixal3d.sh` (and check the wheel carries your GPU's arch kernels).
+- **VRAM.** Gates use measured peaks + headroom: ~9 GB free for low-VRAM mode,
+  ~27 GB for standard. Smaller cards: low-VRAM mode only. The doctor tells you
+  which mode fits before you submit.
+- **Linux + systemd** for `serve.sh` (the UI works without it — run
+  `uv run python -m fermi3d.webapp.server` directly). Windows/macOS are untested;
+  the CUDA extension builds assume a Linux toolchain.
+- **natten cannot build for sm_120** (and ships no wheels elsewhere either); NAF
+  upsampling stays off, costing slightly softer high-res detail. The doctor warns.
+- **Network + Hugging Face access** for weights (~23 GB) and the ungated DINOv3
+  mirror; no gate approvals are required anywhere in the stack.
+
 ## Licence
 
 This repository's own code is **MIT** (see `LICENSE`). The models it downloads are governed by
