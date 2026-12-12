@@ -376,3 +376,42 @@ def test_capability_probes_are_cached(tmp_path: Path) -> None:
     calls_after_first = len(harness.runner._capability_cache)
     harness.runner._env()
     assert len(harness.runner._capability_cache) == calls_after_first
+
+
+# -- runner command line (MoGe FOV bypass) ----------------------------------------
+
+
+def _runner_for(tmp_path: Path):
+    from fermi3d.webapp.runner import Pixal3DRunner
+
+    return Pixal3DRunner(repo_root=tmp_path, python=tmp_path / "py")
+
+
+def test_single_command_passes_manual_fov_by_default(tmp_path: Path) -> None:
+    """Regression: without --fov, inference.py loads MoGe-2 from
+    Ruicheng/moge-2-vitl — an EMPTY repo whose model.pt 404s — and every
+    single-photo webapp job died ~35 s in (observed 2026-11-11). The batch
+    runner always passed --fov 0.2; the webapp runner must too."""
+    from fermi3d.webapp.runner import DEFAULT_FOV_RADIANS
+
+    cmd = _runner_for(tmp_path)._command_single(
+        photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=True)
+    assert "--fov" in cmd
+    assert cmd[cmd.index("--fov") + 1] == str(DEFAULT_FOV_RADIANS)
+    assert "--low_vram" in cmd
+
+
+def test_single_command_fov_overridable_by_env(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("FERMI3D_FOV", "0.35")
+    cmd = _runner_for(tmp_path)._command_single(
+        photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=False)
+    assert cmd[cmd.index("--fov") + 1] == "0.35"
+    assert "--low_vram" not in cmd
+
+
+def test_single_command_fov_nonpositive_skips_flag(tmp_path: Path, monkeypatch) -> None:
+    """An explicit non-positive override attempts the MoGe path (documented escape hatch)."""
+    monkeypatch.setenv("FERMI3D_FOV", "-1")
+    cmd = _runner_for(tmp_path)._command_single(
+        photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=False)
+    assert "--fov" not in cmd

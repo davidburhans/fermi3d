@@ -43,6 +43,15 @@ class InferenceRunner(Protocol):
     def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult: ...
 
 
+#: Manual FOV (radians) for single-photo runs. Pixal3D's default FOV path uses
+#: MoGe-2 (Ruicheng/moge-2-vitl), whose repo is EMPTY — model.pt 404s, observed
+#: live via the webapp on 2026-11-11 — and whose licence is CC-BY-NC-SA, which
+#: this project excludes anyway. run_pixal3d.sh bypasses both with --fov 0.2;
+#: the runner must do the same or every single-photo job dies ~35 s in.
+#: Override with FERMI3D_FOV (radians); set it <= 0 to attempt the MoGe path.
+DEFAULT_FOV_RADIANS = 0.2
+
+
 class Pixal3DRunner:
     """Adapter around vendor/Pixal3D/inference{,_mv}.py."""
 
@@ -65,15 +74,24 @@ class Pixal3DRunner:
         self._capability_cache: dict[str, bool] = {}
 
     def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult:
+        command = self._command_single(photo, output, low_vram)
+        return self._execute(command, output)
+
+    def _command_single(self, photo: Path, output: Path, low_vram: bool) -> list[str]:
+        """Build the inference.py command line. Separate so tests assert on it
+        without spawning an interpreter."""
         command = [
             self._python, str(self._infer),
             "--image", str(photo),
             "--output", str(output),
             "--model_path", self._model,
         ]
+        fov = float(os.environ.get("FERMI3D_FOV", DEFAULT_FOV_RADIANS))
+        if fov > 0:
+            command += ["--fov", str(fov)]
         if low_vram:
             command.append("--low_vram")
-        return self._execute(command, output)
+        return command
 
     def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult:
         command = [
