@@ -46,48 +46,25 @@ Pixal3D's own licence file reads `MIT License / Copyright (c) 2026 Tencent`
 - **Multi-view variants exist as configs only.** `ckpts/*_mv.json` and `pipeline_mv.json` are
   present, but no `*_mv.safetensors` were ever downloaded.
 
-## Superseded stack — not used by `run_pixal3d.sh`
-
-Kept on disk from the earlier iterations. None of these contribute to any generated GLB.
-
-| Model | Artifact | Size | Licence | Why it stopped |
-|---|---|---|---|---|
-| BEN3 | `weights/BEN3/ben3.safetensors` | 0.43 GiB | MIT | replaced by BiRefNet inside Pixal3D |
-| DA3METRIC-LARGE | `weights/DA3METRIC-LARGE/model.safetensors` | 1.24 GiB | Apache-2.0 | depth path unused by the Pixal3D route |
-| Depth Pro 2 L | `weights/DepthPro2-L/model.safetensors` | 1.24 GiB | **Apple research-only** | not commercially usable |
-| Depth Pro 2 B | `weights/DepthPro2-B/model.safetensors` | 0.36 GiB | **Apple research-only** | not commercially usable |
-| Depth Pro 2 focal | `weights/DepthPro2-focal/model.safetensors` | 0.09 GiB | **Apple research-only** | not commercially usable |
-| idol denoiser | `weights/idol/denoiser.safetensors` | 1.38 GiB | Apache-2.0 | needs FLUX.2-dev VAE (BFL non-commercial) |
-| idol decoder_gs | `weights/idol/decoder_gs.safetensors` | 0.88 GiB | Apache-2.0 | same |
-| idol decoder | `weights/idol/decoder.safetensors` | 0.19 GiB | Apache-2.0 | same |
-| idol birefnet | `weights/idol/birefnet.safetensors` | 0.41 GiB | Apache-2.0 | same |
-
-**idol is Apache-2.0, not non-commercial.** Its model card front-matter reads `license: apache-2.0`
-and the card carries no restrictive clause. It was disqualified for a different reason: it needs
-FLUX.2-dev's VAE, and FLUX.2-dev is under BFL's Non-Commercial License. grog3d is the genuinely
-non-commercial one (FAIR Noncommercial Research).
-
 ## Licence summary for generated models
 
 Every GLB the pipeline produces is an output of models 1–9 above.
 
 - **MIT:** Pixal3D (all 7 checkpoints), BiRefNet — unambiguous.
 - **Meta DINOv3 License:** the image-conditioning encoder. Permissive in grant, custom in terms.
-- **Not present in the pipeline path:** Apple Depth Pro 2 (research-only) and the idol/FLUX chain.
+  Commercial use is not excluded.
 
 ## Disk accounting
 
 ```
-weights/Pixal3D            23 GiB   (active)
-weights/idol              3.0 GiB   (superseded)
-weights/DA3METRIC-LARGE   1.3 GiB   (superseded)
-weights/DepthPro2-L       1.3 GiB   (superseded)
-weights/BEN3              443 MiB   (superseded)
-weights/DepthPro2-B       369 MiB   (superseded)
-weights/DepthPro2-focal    90 MiB   (superseded)
-HF cache: DINOv3          1.2 GiB   (active)
-HF cache: BiRefNet        425 MiB   (active)
+weights/Pixal3D            23 GiB   (required)
+HF cache: DINOv3          1.2 GiB   (required)
+HF cache: BiRefNet        425 MiB   (required)
 ```
+
+A checkout that also ran the removed BEN3 / DA3 / Depth Pro 2 / idol stack still has roughly
+7 GiB of weights on disk that nothing reads any more (`weights/BEN3`, `weights/DA3METRIC-LARGE`,
+`weights/DepthPro2-*`, `weights/idol`). They are gitignored and safe to delete.
 
 ## Regenerating this inventory
 

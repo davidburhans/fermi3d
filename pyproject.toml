@@ -1,10 +1,14 @@
 [project]
 name = "fermi3d"
-version = "0.1.0"
-description = "Photo-to-3D model pipeline (Pixal3D): CLI batch runner plus a web app for user-submitted photos"
+version = "0.2.0"
+description = "Photo-to-3D textured models via Pixal3D: a serial CLI batch runner plus a web app for user-submitted photos"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
+# The webapp and its post-processing need only these. Inference itself runs in a
+# SEPARATE venv (.venv-pixal3d) built by setup_pixal3d.sh, because Pixal3D's CUDA
+# extensions need torch built against the system nvcc major and that torch cannot
+# share an interpreter with this environment.
 dependencies = [
     "numpy>=2",
     "pillow>=10",
@@ -13,31 +17,17 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
-    # Lint + type check. Neither ran before: the source carried 10 `# type: ignore`
-    # comments, so a checker had been used by hand, but nothing in the repo enforced
-    # it and the ignores were never re-verified.
+    # Lint + type check.
     #
-    #   uv run ruff check . && uv run mypy
-    #
-    # DO NOT `uv sync` this environment to install them. .venv was built by
-    # setup_legacy.sh with the vendor packages (ben3, depth-pro-2, idol) and the full
-    # legacy stack, and uv.lock does not describe that: `uv sync --extra dev`
-    # uninstalls 132 packages (torch, every nvidia-* wheel, transformers,
-    # open3d, opencv, scipy, matplotlib) and `--extra dev --extra legacy` still
-    # uninstalls 91. Install additively instead:
+    # A .venv built before the 2026-12-12 legacy-stack removal still carries ~130
+    # packages (torch, transformers, open3d, ...) that uv.lock does not describe,
+    # so `uv sync` would uninstall them. On such a venv, install additively:
     #
     #   uv pip install --python .venv/bin/python ruff mypy
+    #
+    # On a fresh clone `uv sync --extra dev` is simply correct and complete.
     "ruff>=0.16",
     "mypy>=1.11",
-]
-# The earlier BEN3 + Depth Pro 2 stack. Kept lockable so the cu128 torch pin is recorded;
-# the vendor-local packages (BEN3, ml-depth-pro-2, idol-sdk) are installed by setup_legacy.sh
-# because they live in gitignored vendor/ checkouts.
-legacy = [
-    "torch==2.11.0+cu128",
-    "torchvision==0.26.0+cu128",
-    "safetensors>=0.4",
-    "huggingface_hub>=0.34",
 ]
 
 [build-system]
@@ -46,19 +36,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/fermi3d"]
-
-[tool.uv]
-
-[[tool.uv.index]]
-name = "pytorch-cu128"
-url = "https://download.pytorch.org/whl/cu128"
-explicit = true
-
-[tool.uv.sources]
-# torch+cu128 local-version wheels exist only on the PyTorch index. The index is `explicit`,
-# so it is consulted only for these two packages; anything else resolves against PyPI.
-torch = [{ index = "pytorch-cu128" }]
-torchvision = [{ index = "pytorch-cu128" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -72,8 +49,8 @@ src = ["src", "tests"]
 [tool.ruff.lint]
 # E/F/W correctness, I import order, UP pyupgrade, B bugbear, C4 comprehensions,
 # SIM simplify, RET returns, RUF ruff-native (incl. RUF100 for stale noqa),
-# N naming — the module already carries `# noqa: N802 — stdlib naming`, so the
-# rule was intended and simply never wired up.
+# N naming, BLE blind-except (the webapp catches Exception deliberately in five
+# documented places, so the rule is on and those sites carry `# noqa: BLE001`).
 select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RET", "RUF", "N", "BLE"]
 
 [tool.ruff.lint.per-file-ignores]
@@ -96,24 +73,8 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true
 
-# Optional at type-check time. The vendored model packages ship no py.typed
-# marker and three of them (ben3, depth_pro_2, and open3d with it) live in
-# gitignored checkouts installed by setup_legacy.sh; torch and safetensors are
-# the legacy stack's. A fresh `uv sync --extra dev` clone has NONE of these, so
-# mypy must stay clean in both that minimal venv and the full one setup builds.
-# Silence the import only; attributes reached through them stay unchecked where
-# they do have stubs.
-[[tool.mypy.overrides]]
-module = [
-    "ben3.*", "depth_pro_2.*", "depth_anything_3.*", "open3d.*",
-    "torch", "torchvision", "safetensors.*",
-]
-ignore_missing_imports = true
-
-# The one module with a `# type: ignore` whose necessity depends on whether
-# open3d happens to be installed: against its (over-narrow) py.typed stubs the
-# ignore is required; with open3d absent the call is Any and the identical ignore
-# becomes "unused". warn_unused_ignores stays on globally — relaxed here only.
-[[tool.mypy.overrides]]
-module = ["fermi3d.adapters.unproject_builder"]
-warn_unused_ignores = false
+# No [[tool.mypy.overrides]] here any more. They existed only for the removed
+# legacy stack's optional imports (ben3, depth_pro_2, depth_anything_3, open3d,
+# torch, safetensors) and for one module whose `# type: ignore` was necessary or
+# not depending on whether open3d happened to be installed. With those modules
+# gone there is nothing optional left to silence, so the config is complete.
