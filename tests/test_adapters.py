@@ -21,8 +21,8 @@ from fermi3d.config import PipelineConfig
 from fermi3d.geometry import PinholeCamera, unproject_to_points
 from fermi3d.imaging import Photo
 from fermi3d.pipeline import default_builders
-from fermi3d.report import write_report
 from fermi3d.ports import DepthEstimate, SurfaceModel
+from fermi3d.report import write_report
 
 
 def make_photo(width: int = 8, height: int = 6) -> Photo:
@@ -39,7 +39,8 @@ def completed(stderr: str, code: int = 1) -> subprocess.CompletedProcess[str]:
 
 def test_gate_failure_is_explained_as_a_gate_problem() -> None:
     """The 403 must tell the user to accept the encoders, not dump a traceback."""
-    reason = _explain_failure(completed("Access to model X is restricted and you are not in the authorized list"))
+    reason = _explain_failure(
+        completed("Access to model X is restricted and you are not in the authorized list"))
     assert "gated encoders" in reason
     assert "dinov3-vith16plus" in reason
 

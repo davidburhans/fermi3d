@@ -21,10 +21,13 @@ Example:
 
 from __future__ import annotations
 
+import contextlib
 import io
+import re
 import shutil
 import threading
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +42,25 @@ from .store import JobStore
 #: Uploads larger than this are refused before touching disk. Phone photos are
 #: 3-8 MB; 40 MB leaves room for RAW-adjacent JPEGs without filling the disk.
 MAX_UPLOAD_BYTES = 40 * 1024 * 1024
+
+#: A staged upload's token is always ``uuid4().hex[:16]``.
+_TOKEN_PATTERN = re.compile(r"[0-9a-f]{16}")
+
+
+def _validate_upload_token(token: str) -> None:
+    """Refuse anything that is not a well-formed upload token.
+
+    This matters because :meth:`ConversionService.upload_path` interpolates the
+    token into a **glob pattern**, not a literal filename. Unvalidated, ``"*"``
+    matches every staged photo — a job could then be bound to a photo it was
+    never given, nondeterministically — and a token containing ``/`` or ``..``
+    can climb out of uploads/. Reproduced 2026-12-11.
+    """
+    if not _TOKEN_PATTERN.fullmatch(token):
+        raise ValueError(
+            f"upload token {token!r} is not a 16-character lowercase hex id; "
+            "expected the uuid4().hex[:16] value returned by POST /api/upload"
+        )
 
 _ALLOWED_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 
@@ -66,16 +88,36 @@ class ConversionService:
         probe: GpuVramProbe,
         runner: InferenceRunner,
         gate: VramGate | None = None,
+        readiness: Callable[[], list[str]] | None = None,
     ) -> None:
         self._config = config
         self._store = store
         self._probe = probe
         self._runner = runner
         self._gate = gate or VramGate()
+        # Driven port: names the environment pieces a conversion cannot run
+        # without. None means "assume installed" (what the CPU tests use).
+        self._readiness = readiness
         self._worker: threading.Thread | None = None
         self._stop = threading.Event()
         for directory in (config.uploads_dir, config.models_dir):
             directory.mkdir(parents=True, exist_ok=True)
+
+    def _gate_result(self, low_vram: bool) -> tuple[bool, str]:
+        """(fits, reason) for one job: environment first, then free VRAM.
+
+        The environment check comes first on purpose. A fresh clone used to pass
+        the VRAM gate, queue, and only then fail in the worker because
+        .venv-pixal3d did not exist — a several-second round trip to learn
+        something a filesystem stat already knew.
+        """
+        gaps = self._readiness() if self._readiness else []
+        if gaps:
+            return False, (
+                f"environment not ready: missing {', '.join(gaps)}. "
+                "Run ./setup_pixal3d.sh (installs all of it; ~23 GB, ~15 min)."
+            )
+        return self._gate.check(self._probe, low_vram)
 
     # -- uploads -------------------------------------------------------------
 
@@ -106,6 +148,7 @@ class ConversionService:
         return token
 
     def upload_path(self, token: str) -> Path:
+        _validate_upload_token(token)
         matches = list(self._config.uploads_dir.glob(f"{token}.*"))
         if not matches:
             raise KeyError(f"no staged upload for token {token!r}")
@@ -134,7 +177,7 @@ class ConversionService:
                 "use batch mode for a single photo"
             )
 
-        gate_ok, gate_reason = self._gate.check(self._probe, low_vram)
+        gate_ok, gate_reason = self._gate_result(low_vram)
         jobs: list[Job] = []
         if mode == "batch":
             # Idempotency is per JOB, not per submit: without the index suffix every
@@ -179,7 +222,7 @@ class ConversionService:
             raise KeyError(f"unknown job {job_id!r}")
         if job.status not in (JobStatus.FAILED, JobStatus.REJECTED):
             raise ValueError(f"job {job_id!r} is {job.status.value}; only failed/rejected can retry")
-        gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
+        gate_ok, gate_reason = self._gate_result(job.low_vram)
         queued = self._store.transition(job.id, JobStatus.QUEUED, error="")
         if not gate_ok:
             return self._store.transition(queued.id, JobStatus.REJECTED, error=gate_reason)
@@ -216,15 +259,19 @@ class ConversionService:
         for name in (f"{job.id}.glb", job.model):
             if not name:
                 continue
-            try:
+            with contextlib.suppress(OSError):
                 (self._config.models_dir / name).unlink(missing_ok=True)
-            except OSError:
-                pass
         referenced = {
             token for other in self._store.all_jobs() for token in other.photos
         }
         for token in job.photos:
             if token in referenced:
+                continue
+            # Best-effort cleanup must never glob an unvalidated token: a job
+            # journaled before token validation existed could carry "*" here.
+            try:
+                _validate_upload_token(token)
+            except ValueError:
                 continue
             try:
                 for staged in self._config.uploads_dir.glob(f"{token}.*"):
@@ -281,7 +328,7 @@ class ConversionService:
         swallowed and the worker moves on.
         """
         try:
-            gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
+            gate_ok, gate_reason = self._gate_result(job.low_vram)
             if not gate_ok:
                 self._store.transition(job.id, JobStatus.REJECTED, error=gate_reason)
                 return
@@ -289,10 +336,8 @@ class ConversionService:
         except KeyError:
             return
         try:
-            if running.kind == KIND_SINGLE:
-                result = self._run_single(running)
-            else:
-                result = self._run_fusion(running)
+            result = (self._run_single(running) if running.kind == KIND_SINGLE
+                      else self._run_fusion(running))
         except Exception as exc:  # noqa: BLE001 — a worker must survive any job
             self._store.transition(
                 running.id, JobStatus.FAILED,

@@ -204,25 +204,50 @@ function hideBannerIfEmpty() {
   if (outbox.length === 0) $('banner').classList.remove('show');
 }
 
-window.retryOutbox = async function retryOutbox() {
+// Push one submit and, on success, drop it from the outbox.
+//
+// The index is looked up AGAIN here rather than trusted from the caller's
+// snapshot: deleteJob() removes entries by client_id while a repush is in
+// flight, so indexOf can legitimately return -1 — and splice(-1, 1) removes
+// the LAST element. That silently discarded an unconfirmed submission, which
+// is the precise loss this outbox exists to prevent (reproduced 2026-12-11 in
+// tests/frontend/render_test.mjs).
+async function repushEntry(entry) {
+  const res = await fetch('/api/repush', {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({jobs: [entry]}),
+  });
+  if (!res.ok) return false;
+  const at = outbox.indexOf(entry);
+  if (at !== -1) outbox.splice(at, 1);
+  return true;
+}
+
+// Re-entrancy guard: the interval below fires unconditionally, so a slow repush
+// (easy while the GPU gate is busy) overlaps the next tick and two runs walk the
+// same snapshot, double-sending and racing on the same removals.
+let repushInFlight = false;
+
+async function retryOutbox() {
+  if (repushInFlight) return;
   if (outbox.length === 0) { hideBannerIfEmpty(); return; }
-  const pending = [...outbox];
+  repushInFlight = true;
   let failed = 0;
-  for (const entry of pending) {
-    try {
-      const res = await fetch('/api/repush', {
-        method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({jobs: [entry]}),
-      });
-      if (!res.ok) failed++;
-      else { outbox.splice(outbox.indexOf(entry), 1); }
-    } catch { failed++; }
+  try {
+    for (const entry of [...outbox]) {
+      let pushed = false;
+      try { pushed = await repushEntry(entry); } catch { pushed = false; }
+      if (!pushed) failed++;
+    }
+    saveOutbox();
+    if (failed > 0) banner(`${failed} submission(s) still failing — will keep retrying.`);
+    else hideBannerIfEmpty();
+    refreshJobs();
+  } finally {
+    repushInFlight = false;
   }
-  saveOutbox();
-  if (failed > 0) banner(`${failed} submission(s) still failing — will keep retrying.`);
-  else hideBannerIfEmpty();
-  refreshJobs();
-};
+}
+window.retryOutbox = retryOutbox;
 
 // Auto-retry the outbox every 10 s while anything is stuck, and on page load.
 setInterval(retryOutbox, 10_000);

@@ -56,14 +56,14 @@ def resize_depth(depth: FloatArray, height: int, width: int) -> FloatArray:
 
     resized = np.asarray(
         Image.fromarray(filled.astype(np.float32), mode="F").resize(
-            (width, height), Image.BILINEAR
+            (width, height), Image.Resampling.BILINEAR
         ),
         dtype=np.float32,
     )
     # Re-apply the mask at the target resolution so sky stays excluded.
     mask = np.asarray(
         Image.fromarray(finite.astype(np.uint8) * 255, mode="L").resize(
-            (width, height), Image.NEAREST
+            (width, height), Image.Resampling.NEAREST
         )
     )
     return np.where(mask > 127, resized, np.inf).astype(np.float32)
@@ -106,7 +106,7 @@ def resize_mask(mask: npt.NDArray[np.bool_], height: int, width: int) -> npt.NDA
         return mask
     resized = np.asarray(
         Image.fromarray((mask.astype(np.uint8) * 255), mode="L").resize(
-            (width, height), Image.NEAREST
+            (width, height), Image.Resampling.NEAREST
         )
     )
     return resized > 127
@@ -172,7 +172,7 @@ class DA3MetricEstimator:
         out = photo.source.parent / f".{photo.name}_da3.npz"
         # The DA3 virtualenv has no fermi3d installed, so hand it the source tree explicitly.
         env = {**os.environ, "PYTHONPATH": f"{SOURCE_ROOT}{os.pathsep}{os.environ.get('PYTHONPATH', '')}"}
-        result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        result = subprocess.run(  # fixed argv, no shell
             self._command(photo, out),
             capture_output=True, text=True, timeout=self.timeout_s, check=False, env=env,
         )
@@ -181,8 +181,10 @@ class DA3MetricEstimator:
 
         with np.load(out) as data:
             depth = resize_depth(data["depth"], photo.height, photo.width)
-            conf = data["conf"] if "conf" in data else None
-            sky = data["sky"] if "sky" in data else None
+            # NpzFile.get() returns None for an absent key, which is exactly the
+            # "DA3 did not emit this array" case both fields model.
+            conf = data.get("conf")
+            sky = data.get("sky")
 
         # Resolution order: what EXIF gave us, then whatever DA3 echoed back, then an assumption.
         # DA3METRIC-LARGE returns intrinsics=None in practice, so without this chain the focal

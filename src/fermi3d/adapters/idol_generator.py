@@ -17,7 +17,6 @@ Example:
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -96,7 +95,7 @@ class IdolGenerator:
         if shutil.which("nvidia-smi") is None and self.device == "cuda":
             return self._skipped(out_dir, photo.name, "no NVIDIA driver visible; set device='cpu'")
 
-        result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        result = subprocess.run(  # fixed argv, no shell
             self._command(photo.source, out_dir),
             capture_output=True, text=True, timeout=self.timeout_s, check=False,
         )

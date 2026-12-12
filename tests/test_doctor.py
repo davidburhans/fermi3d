@@ -14,7 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from fermi3d.webapp.doctor import CheckResult, run_doctor
+from fermi3d.webapp import doctor, server
+from fermi3d.webapp.doctor import CheckResult, blocking_gaps, run_doctor
 
 
 class FakeRunner:
@@ -158,3 +159,76 @@ def test_doctor_never_raises_on_a_broken_runner(tmp_path: Path) -> None:
     results = run_doctor(root, runner=exploding)
     assert results, "doctor must still produce verdicts"
     assert any(r.level == "fail" for r in results)
+
+
+# -- blocking_gaps: the fast subset the submit gate uses ----------------------
+
+
+def test_blocking_gaps_is_empty_for_a_healthy_repo(tmp_path: Path) -> None:
+    """Nothing missing means nothing blocks a job."""
+    assert blocking_gaps(healthy_repo(tmp_path)) == []
+
+
+def test_blocking_gaps_names_every_missing_piece(tmp_path: Path) -> None:
+    """A bare clone reports all three, so the reject message can name them."""
+    assert blocking_gaps(tmp_path) == ["venv", "vendor", "weights"]
+
+
+def test_blocking_gaps_never_shells_out(tmp_path: Path,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """The submit gate calls this on every request, so it must stay filesystem-only.
+
+    A runner that raises proves no blocking probe reached subprocess. The gpu,
+    torch-arch and natten checks DO shell out, so this also fails if anyone adds
+    one of those to BLOCKING_CHECKS.
+    """
+    def exploding(command: list[str]) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"blocking_gaps must not run a subprocess: {command}")
+
+    monkeypatch.setattr(doctor, "_default_runner", exploding)
+    assert blocking_gaps(healthy_repo(tmp_path)) == []
+
+
+def test_blocking_gaps_survives_a_probe_that_errors(tmp_path: Path) -> None:
+    """A check that itself blows up is not evidence of a gap."""
+    root = healthy_repo(tmp_path)
+    original = doctor._check_weights
+
+    def broken(repo: Path, run: object) -> doctor.CheckResult:
+        raise RuntimeError("probe exploded")
+
+    doctor._check_weights = broken  # type: ignore[assignment]
+    try:
+        # weights is now unprovable, but venv/vendor still pass and nothing raises.
+        assert blocking_gaps(root) == []
+    finally:
+        doctor._check_weights = original  # type: ignore[assignment]
+
+
+# -- the standalone CLI -------------------------------------------------------
+
+
+def test_doctor_cli_exits_nonzero_on_a_bare_clone(tmp_path: Path, capsys: object) -> None:
+    """`python -m fermi3d.webapp.doctor` must report and fail, not crash.
+
+    This is the fresh-clone entry point: it answers "what do I need?" in seconds
+    without weights, a GPU or a CUDA toolkit.
+    """
+    assert doctor.main(["--repo-root", str(tmp_path)]) == 1
+
+
+def test_doctor_cli_exits_zero_when_ready(tmp_path: Path) -> None:
+    """A healthy repo exits 0 so it can gate CI or a setup script."""
+    assert doctor.main(["--repo-root", str(healthy_repo(tmp_path))]) == 0
+
+
+def test_default_repo_root_is_the_checkout_not_cwd() -> None:
+    """State and fixes resolve to one tree regardless of where you typed the command.
+
+    Regression: the server used to default --repo-root to Path.cwd(), so running
+    it from elsewhere scattered data/ into that directory while printing fixes
+    for scripts that were not there.
+    """
+    root = server.default_repo_root()
+    assert (root / "pyproject.toml").exists(), f"{root} is not the repo root"
+    assert (root / "src" / "fermi3d").is_dir()

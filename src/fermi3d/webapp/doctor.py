@@ -17,11 +17,13 @@ Example:
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Protocol
+from typing import Protocol
 
 #: Free-VRAM gates, matching gpu.VramGate (measured peaks + headroom).
 LOW_VRAM_NEEDED_MIB = 9_000
@@ -171,7 +173,8 @@ def _check_gpu(root: Path, run: CommandRunner) -> CheckResult:
     if free_mib >= LOW_VRAM_NEEDED_MIB:
         return CheckResult("gpu", "warn", detail + " — fits low-VRAM mode only (tick the box)")
     return CheckResult("gpu", "warn",
-                       detail + f" — fits neither mode yet (< {LOW_VRAM_NEEDED_MIB} MiB); jobs will be rejected",
+                       detail + f" — fits neither mode yet (< {LOW_VRAM_NEEDED_MIB} MiB); "
+                                "jobs will be rejected",
                        "free the GPU (e.g. stop the LLM server) or retry later")
 
 
@@ -185,7 +188,8 @@ def _check_torch_arch(root: Path, run: CommandRunner) -> CheckResult:
         # is empty (no CUDA device), collapsing two fields into one.
         completed = _run(run, [str(python), "-c",
                                "import torch;"
-                               "cap=''.join(map(str, torch.cuda.get_device_capability(0))) if torch.cuda.is_available() else '';"
+                               "cap=''.join(map(str, torch.cuda.get_device_capability(0)))"
+                               " if torch.cuda.is_available() else '';"
                                "print('|'.join([torch.__version__, torch.version.cuda or '', cap,"
                                "','.join(torch.cuda.get_arch_list())]))"])
         if completed.returncode != 0:
@@ -201,7 +205,8 @@ def _check_torch_arch(root: Path, run: CommandRunner) -> CheckResult:
         return CheckResult("torch-arch", "ok", f"torch {version} cu{cuda_version} has {needed} kernels")
     return CheckResult("torch-arch", "fail",
                        f"torch {version} cu{cuda_version} lacks {needed} kernels (has: {arch_list[:60]})",
-                       "rebuild extensions with FERMI3D_CUDA_ARCH matching this GPU, or reinstall a matching torch wheel")
+                       "rebuild extensions with FERMI3D_CUDA_ARCH matching this GPU, "
+                       "or reinstall a matching torch wheel")
 
 
 def _check_natten(root: Path, run: CommandRunner) -> CheckResult:
@@ -217,3 +222,92 @@ def _check_natten(root: Path, run: CommandRunner) -> CheckResult:
     return CheckResult("natten", "warn",
                        "natten absent — NAF upsampling OFF (slightly softer high-res detail; "
                        "expected on sm_120 where natten cannot build)")
+
+
+#: The checks whose failure makes a conversion IMPOSSIBLE, in fix order. All three
+#: are pure filesystem probes — no subprocess — so the submit gate can call this
+#: on every request without paying for nvidia-smi or a torch import.
+BLOCKING_CHECKS: tuple[Callable[[Path, CommandRunner], CheckResult], ...] = (
+    _check_venv,
+    _check_vendor_sources,
+    _check_weights,
+)
+
+
+def blocking_gaps(repo_root: Path | str) -> list[str]:
+    """Names of the environment pieces a conversion cannot run without.
+
+    An empty list means the stack is installed. The submit gate uses this so a
+    fresh clone is told "environment not ready: venv, vendor, weights" at submit
+    time, instead of queueing a job that the worker then cannot run because
+    .venv-pixal3d does not exist. A probe that itself errors is NOT counted as a
+    gap: only a definitive "fail" verdict blocks a job.
+
+    Example:
+        >>> blocking_gaps(".")            # doctest: +SKIP
+        ['venv', 'vendor', 'weights']
+    """
+    root = Path(repo_root).resolve()
+    gaps: list[str] = []
+    for check in BLOCKING_CHECKS:
+        try:
+            result = check(root, _default_runner)
+        except Exception:  # noqa: BLE001 — a broken probe must not block every submit
+            continue
+        if result.level == "fail":
+            gaps.append(result.name)
+    return gaps
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the doctor from a shell and exit non-zero if anything failed.
+
+    This is the answer to "I cloned the repo, what do I do?": it reports the
+    whole environment in a few seconds WITHOUT the 23 GB of weights, a CUDA
+    toolkit, or a GPU, so you can see exactly what is missing before committing
+    to setup_pixal3d.sh.
+
+    Example:
+        >>> raise SystemExit(main([]))    # doctest: +SKIP
+    """
+    parser = argparse.ArgumentParser(
+        prog="python -m fermi3d.webapp.doctor",
+        description="Report whether this checkout can run a conversion, and how to fix it.",
+    )
+    parser.add_argument("--repo-root", type=Path, default=None,
+                        help="defaults to the repository this package is installed from")
+    args = parser.parse_args(argv)
+
+    root = args.repo_root or default_repo_root()
+    print(f"fermi3d environment check: {root}", flush=True)
+    failures = 0
+    for check in run_doctor(root):
+        marker = {"ok": "OK  ", "warn": "WARN", "fail": "FAIL"}[check.level]
+        print(f"  [{marker}] {check.name}: {check.message}", flush=True)
+        if check.fix:
+            print(f"         fix: {check.fix}", flush=True)
+        failures += check.level == "fail"
+
+    gaps = blocking_gaps(root)
+    print(flush=True)
+    if not gaps:
+        print("Environment ready — jobs will run.", flush=True)
+    else:
+        print(f"NOT ready to convert. Missing: {', '.join(gaps)}", flush=True)
+        print("  ./setup_pixal3d.sh   installs all of it (~23 GB, ~15 min, needs CUDA 13.x)",
+              flush=True)
+    return 1 if failures else 0
+
+
+def default_repo_root() -> Path:
+    """The repository root inferred from where this package lives.
+
+    ``src/fermi3d/webapp/doctor.py`` -> parents[3] is the checkout. Deriving it
+    rather than using the cwd means state and fixes resolve to the same tree no
+    matter which directory the command was run from.
+    """
+    return Path(__file__).resolve().parents[3]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

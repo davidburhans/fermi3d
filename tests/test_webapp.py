@@ -24,9 +24,14 @@ from fermi3d.webapp.jobs import (
 )
 from fermi3d.webapp.multiview import orbit_frames, write_transforms
 from fermi3d.webapp.store import JobStore
-
-from webapp_fakes import ExplodingProbe, FakeProbe, FakeRunner, make_service, tiny_png_bytes
-
+from webapp_fakes import (
+    BrokenEnvironment,
+    ExplodingProbe,
+    FakeProbe,
+    FakeRunner,
+    make_service,
+    tiny_png_bytes,
+)
 
 # -- jobs domain ----------------------------------------------------------------
 
@@ -41,7 +46,7 @@ def test_done_is_terminal() -> None:
 
 def test_illegal_transition_raises_with_values() -> None:
     job = new_job(kind="single", photos=("a",), low_vram=True)
-    with pytest.raises(ValueError, match="uploaded.*done"):
+    with pytest.raises(ValueError, match=r"uploaded.*done"):
         advanced(job, JobStatus.DONE)
 
 
@@ -491,3 +496,108 @@ def test_delete_unknown_job_is_keyerror(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     with pytest.raises(KeyError):
         service.delete("nope")
+
+
+# -- upload tokens are identifiers, not glob patterns --------------------------
+
+
+@pytest.mark.parametrize("bad_token", ["*", "..", "../../../etc", "nope", "A" * 16, "", "a" * 17])
+def test_malformed_upload_token_is_rejected(tmp_path: Path, bad_token: str) -> None:
+    """A token must match uuid4().hex[:16] exactly.
+
+    upload_path() interpolates it into glob(), so "*" would match every staged
+    photo and ".." could climb out of uploads/. Reproduced 2026-12-11: a job
+    submitted with tokens=["*"] was bound to a photo it was never given.
+    """
+    service = make_service(tmp_path)
+    service.stage_upload("p.png", tiny_png_bytes())
+    with pytest.raises(ValueError, match="not a 16-character lowercase hex id"):
+        service.upload_path(bad_token)
+
+
+def test_submit_with_a_wildcard_token_creates_no_job(tmp_path: Path) -> None:
+    """The whole point: "*" must not bind a job to someone else's upload."""
+    service = make_service(tmp_path)
+    service.stage_upload("victim.png", tiny_png_bytes())
+    with pytest.raises(ValueError, match="not a 16-character"):
+        service.submit(tokens=("*",), mode="batch", low_vram=True, client_id="c1")
+    assert service.all_jobs() == []
+
+
+def test_wellformed_but_unstaged_token_is_still_a_miss(tmp_path: Path) -> None:
+    """Validation must not turn a genuine 404-shaped miss into a 400."""
+    service = make_service(tmp_path)
+    service.stage_upload("p.png", tiny_png_bytes())
+    with pytest.raises(KeyError, match="no staged upload"):
+        service.upload_path("0" * 16)
+
+
+# -- the environment gate: a fresh clone must not queue into a wall ------------
+
+
+def test_submit_is_rejected_when_the_environment_is_missing(tmp_path: Path) -> None:
+    """A bare clone gets a named rejection, not a job the worker cannot run.
+
+    Before the gate existed, submit only checked free VRAM: a job was QUEUED and
+    the worker then failed because .venv-pixal3d did not exist. The user learned
+    that seconds later, from a log tail.
+    """
+    service = make_service(tmp_path, readiness=BrokenEnvironment(["venv", "vendor", "weights"]))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True, client_id="c1")[0]
+
+    assert job.status is JobStatus.REJECTED
+    assert "environment not ready" in job.error
+    for gap in ("venv", "vendor", "weights"):
+        assert gap in job.error
+    assert "setup_pixal3d.sh" in job.error
+
+
+def test_environment_gap_beats_a_plenty_free_gpu(tmp_path: Path) -> None:
+    """Plenty of free VRAM does not make an uninstalled stack runnable.
+
+    The probe reads 30 GB free, so the VRAM gate would pass; the environment
+    check must still reject, and must be the reason reported.
+    """
+    service = make_service(
+        tmp_path,
+        probe=FakeProbe(free_mib=30_000),
+        readiness=BrokenEnvironment(["weights"]),
+    )
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+
+    assert job.status is JobStatus.REJECTED
+    assert "weights" in job.error
+    assert "not enough free VRAM" not in job.error
+
+
+def test_ready_environment_still_gates_on_vram(tmp_path: Path) -> None:
+    """A fully installed stack must fall through to the VRAM gate unchanged."""
+    service = make_service(tmp_path, probe=FakeProbe(free_mib=1_000),
+                           readiness=BrokenEnvironment([]))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+
+    assert job.status is JobStatus.REJECTED
+    assert "not enough free VRAM" in job.error
+
+
+def test_no_readiness_probe_means_no_environment_gate(tmp_path: Path) -> None:
+    """Tests and embedders without a probe keep the old VRAM-only behaviour."""
+    service = make_service(tmp_path, probe=FakeProbe(free_mib=30_000))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    assert job.status is JobStatus.QUEUED
+
+
+def test_retry_rechecks_the_environment(tmp_path: Path) -> None:
+    """Retrying a rejected job must re-run the environment gate, not just VRAM."""
+    service = make_service(tmp_path, readiness=BrokenEnvironment(["vendor"]))
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    assert job.status is JobStatus.REJECTED
+
+    retried = service.retry(job.id)
+    assert retried.status is JobStatus.REJECTED
+    assert "vendor" in retried.error

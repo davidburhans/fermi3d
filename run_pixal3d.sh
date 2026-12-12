@@ -30,7 +30,9 @@ OUT="${FERMI3D_OUT:-out/pixal3d}"
 MODEL="$PWD/weights/Pixal3D"
 
 export PYTHONPATH="$PWD/vendor/TRELLIS.2:$PWD/vendor/Pixal3D${PYTHONPATH:+:$PYTHONPATH}"
-export CUDA_HOME="${CUDA_HOME:-/opt/cuda}"
+# Resolved, not assumed — /opt/cuda is this machine's layout. See cuda_env.sh.
+source cuda_env.sh
+export CUDA_HOME="$(resolve_cuda_home)"
 export PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True"
 
 if [[ ! -x "$PY" ]]; then

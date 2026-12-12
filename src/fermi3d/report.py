@@ -10,8 +10,8 @@ Example:
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
-from typing import Iterable
 
 from .pipeline import PhotoResult
 
@@ -107,7 +107,7 @@ def _depth_line(depth: object, summary: dict[str, float]) -> str | None:
         return f"- depth available, focal {focal:.0f}px from {source}" if focal else None
 
     return (
-        f"- depth {summary.get('min_m', 0.0):.2f}–{summary.get('max_m', 0.0):.2f} m "
+        f"- depth {summary.get('min_m', 0.0):.2f}–{summary.get('max_m', 0.0):.2f} m "  # noqa: RUF001 — en dash is a range, not a typo
         f"(median {summary.get('median_m', 0.0):.2f} m, "
         f"{summary.get('valid_fraction', 0.0):.0%} of pixels), "
         f"focal {focal:.0f}px from {source}"

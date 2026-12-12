@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .config import PipelineConfig
 from .pipeline import Pipeline, default_builders
+from .ports import DepthEstimator
 from .report import write_report
 
 DEFAULT_SOURCE = Path("in")
@@ -52,7 +53,7 @@ def assemble(config: PipelineConfig, device: str) -> Pipeline:
     return Pipeline(config, segmenter, estimator, default_builders(config))
 
 
-def build_estimator(config: PipelineConfig, device: str):
+def build_estimator(config: PipelineConfig, device: str) -> DepthEstimator:
     """Pick the depth adapter the config asks for.
 
     ``da3`` is the commercial-safe default; the Depth Pro 2 presets remain available for
@@ -88,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         results = assemble(config, args.device).run()
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — a CLI reports any stage failure as a clean exit, not a traceback
         print(f"[fermi3d] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
 

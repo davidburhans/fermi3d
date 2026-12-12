@@ -22,7 +22,7 @@ PRESET="${FERMI3D_PRESET:-da3}"
 MAX_SIDE="${FERMI3D_MAX_SIDE:-1536}"
 
 if [[ ! -x "$PY" ]]; then
-  echo "run_all.sh: no virtualenv at .venv — run setup.sh first" >&2
+  echo "run_all.sh: no virtualenv at .venv — run ./setup_legacy.sh first" >&2
   exit 1
 fi
 echo "=============================================================="
@@ -66,7 +66,7 @@ fi
 for path in "${required[@]}"; do
   if [[ ! -e "$path" ]]; then
     echo "  MISSING: $path" >&2
-    echo "  -> ./setup.sh will fetch it" >&2
+    echo "  -> ./setup_legacy.sh will fetch it" >&2
     exit 1
   fi
   echo "  ok: $path"

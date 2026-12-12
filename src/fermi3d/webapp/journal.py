@@ -17,8 +17,9 @@ import json
 import os
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 
 class JobJournal:
@@ -40,7 +41,9 @@ class JobJournal:
         """Open for appending. Idempotent; safe to call from __enter__."""
         with self._lock:
             if self._handle is None:
-                self._handle = open(self._path, "a", encoding="utf-8")
+                # Long-lived by design: the journal keeps one append handle open
+                # so every append fsyncs the same descriptor.
+                self._handle = open(self._path, "a", encoding="utf-8")  # noqa: SIM115
 
     def append(self, event: dict[str, Any]) -> None:
         """Append one event, then flush and fsync BEFORE returning.
@@ -82,7 +85,7 @@ class JobJournal:
                 self._handle.close()
                 self._handle = None
 
-    def __enter__(self) -> "JobJournal":
+    def __enter__(self) -> JobJournal:
         self.open()
         return self
 

@@ -18,15 +18,29 @@ const html = readFileSync(join(here, '..', '..', 'showcase', 'index.html'), 'utf
 
 // --- extract the render functions and their state from the page source -------
 const names = ['renderJobs', 'renderGallery', 'makeCard', 'jobsSignature', 'updateElapsed',
-               'escapeHtml', 'openModal', 'closeModal', 'enlargeJob'];
+               'escapeHtml', 'openModal', 'closeModal', 'enlargeJob',
+               'repushEntry', 'retryOutbox'];
+// A missing declaration must name itself. Indexing a failed match threw a bare
+// TypeError at this line, which reads as a broken harness rather than as the
+// page having drifted away from what the tests extract.
+const declare = (pattern) => {
+  const m = html.match(pattern);
+  if (!m) throw new Error(`could not extract declaration ${pattern} from index.html`);
+  return m[0];
+};
 const parts = [
-  html.match(/let lastJobsSig = .*?\n/)[0],
-  html.match(/const galleryCards = .*?\n/)[0],
-  html.match(/const galleryJobs = .*?\n/)[0],
-  html.match(/let openJobId = .*?\n/)[0],
+  declare(/let lastJobsSig = .*?\n/),
+  declare(/const galleryCards = .*?\n/),
+  declare(/const galleryJobs = .*?\n/),
+  declare(/let openJobId = .*?\n/),
+  // The re-entrancy flag belongs to the retry loop, so it is extracted with it
+  // rather than stubbed: the guard is only meaningful as real per-page state.
+  declare(/let repushInFlight = .*?\n/),
 ];
 for (const name of names) {
-  const m = html.match(new RegExp(`function ${name}\\(.*?\\n\\}\\n`, 's'));
+  // The optional `async ` prefix matters: repushEntry/retryOutbox are async, and
+  // dropping the keyword would emit a function body containing `await`.
+  const m = html.match(new RegExp(`(async\\s+)?function ${name}\\(.*?\\n\\}\\n`, 's'));
   if (!m) throw new Error(`could not extract function ${name} from index.html`);
   parts.push(m[0]);
 }
@@ -114,7 +128,8 @@ globalThis.document = {
 globalThis.window = {};
 globalThis.$ = (id) => document.getElementById(id);
 
-const { renderJobs, renderGallery, openModal, closeModal, enlargeJob } = await import(modPath);
+const { renderJobs, renderGallery, openModal, closeModal, enlargeJob,
+        retryOutbox } = await import(modPath);
 
 const job = (over = {}) => ({
   id: 'abc123', kind: 'single', photos: ['t1'], low_vram: true, status: 'done',
@@ -253,5 +268,77 @@ check('body scroll restored', document.body.style.overflow === '');
 closeModal();
 enlargeJob('does-not-exist');
 check('enlarge unknown id is a no-op', el('modal').hidden === true);
+
+// --- outbox: the splice(-1) data-loss regression -------------------------------
+// retryOutbox walks a SNAPSHOT of the outbox and awaits a fetch per entry.
+// Anything that mutates the outbox during that await — deleteJob removing by
+// client_id, or a fresh submit being pushed — makes indexOf return -1, and
+// splice(-1, 1) removes the LAST element. An unconfirmed submission then
+// vanishes without ever being retried: the exact loss the outbox exists to
+// prevent. Reproduced 2026-12-11 by interleaving a stale snapshot with a
+// concurrent drain.
+globalThis.outbox = [];
+globalThis.saveOutbox = () => {};
+globalThis.banner = () => {};
+globalThis.hideBannerIfEmpty = () => {};
+globalThis.refreshJobs = () => {};
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+// A gate every in-flight fetch parks on, opened for ALL waiters at once. A
+// per-call resolver would leave the first caller awaiting a promise nothing
+// ever settles, and the suite would hang instead of failing.
+let gateOpen = false;
+let gateWaiters = [];
+let fetches = 0;
+const openGate = () => {
+  gateOpen = true;
+  gateWaiters.splice(0).forEach((resolve) => resolve());
+};
+const holdFetches = () => {
+  gateOpen = false;
+  gateWaiters = [];
+  fetches = 0;
+  globalThis.fetch = async () => {
+    fetches++;
+    if (!gateOpen) await new Promise((resolve) => gateWaiters.push(resolve));
+    return { ok: true };
+  };
+};
+
+// (a) An entry removed mid-repush must not splice away an unrelated one.
+holdFetches();
+globalThis.outbox = [{ client_id: 'A' }];
+const runA = retryOutbox();
+await tick();
+globalThis.outbox = [{ client_id: 'C' }];   // A deleted elsewhere; C just submitted
+openGate();
+await runA;
+check('a removed entry does not splice away an unrelated submission',
+  globalThis.outbox.some((e) => e.client_id === 'C'),
+  `outbox=${JSON.stringify(globalThis.outbox)}`);
+
+// (b) A second call while one is in flight must be skipped, not double-sent.
+holdFetches();
+globalThis.outbox = [{ client_id: 'D' }];
+const runD = retryOutbox();
+await tick();
+// Bounded: with the guard missing this call blocks on the same held fetch, and
+// an unbounded await would hang the suite rather than report a failure.
+const secondReturned = await Promise.race([
+  retryOutbox().then(() => true, () => false),
+  new Promise((resolve) => setTimeout(() => resolve(false), 300)),
+]);
+check('overlapping retry is skipped instead of double-sent',
+  secondReturned && fetches === 1, `fetches=${fetches}, returned=${secondReturned}`);
+openGate();
+await runD;
+await tick();
+
+// (c) The guard must clear afterwards, or nothing would ever retry again.
+globalThis.outbox = [{ client_id: 'E' }];
+globalThis.fetch = async () => ({ ok: true });
+await retryOutbox();
+check('re-entrancy guard clears after a completed retry', globalThis.outbox.length === 0,
+  JSON.stringify(globalThis.outbox));
 
 process.exit(failures === 0 ? 0 : 1);

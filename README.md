@@ -51,14 +51,59 @@ Pixal3D's `NOTICE` was audited component by component — every dependency is pe
 
 ## Running it
 
+### Fresh clone, in order
+
+Everything the repo needs at runtime is gitignored — `vendor/`, `weights/` (~23 GB), `.venv/`,
+`data/`, `in/`, `out/`. A clone is ~3 MB and cannot convert anything until you build the
+environment. In order:
+
+```bash
+# 1. The webapp's own environment (numpy + pillow + the test/lint tools). Seconds.
+uv sync --extra dev
+
+# 2. See where you stand. No GPU, no weights, no downloads — just a verdict.
+.venv/bin/python -m fermi3d.webapp.doctor
+
+# 3. The inference stack. ~23 GB of weights, ~15 min of CUDA extension builds.
+#    Needs an NVIDIA GPU and a CUDA 13.x toolkit (see "Running on another machine").
+./setup_pixal3d.sh
+
+# 4. Run it again; it should now say "Environment ready".
+.venv/bin/python -m fermi3d.webapp.doctor
+
+# 5. Serve.
+.venv/bin/python -m fermi3d.webapp.server     # http://127.0.0.1:8899/
+```
+
+Step 2 is the one to reach for when something is wrong: it prints every gap with the exact
+command that fixes it, and exits non-zero if anything failed. It is safe to run at any point,
+including before any weights exist.
+
+**Which setup script?** There are three, and only one is current:
+
+| Script | Stack | Use it when |
+|---|---|---|
+| `setup_pixal3d.sh` | **Pixal3D — current, MIT throughout** | you want the models this README describes |
+| `setup_da3.sh` | DA3 metric depth (Apache-2.0) | you only need the depth stage |
+| `setup_legacy.sh` | BEN3 + Depth Pro 2 + idol — **non-commercial** | you are reproducing the old results |
+
+`setup_legacy.sh` was called `setup.sh` until 2026-12-12, which made it the obvious thing to
+run on a fresh clone while installing the licence-disqualified pipeline.
+
 ### Web app (the easy way)
 
 A local web page where you choose photos, watch jobs queue, and view the results:
 
 ```bash
-./setup_pixal3d.sh                      # once: env + weights (~23 GB)
-uv run python -m fermi3d.webapp.server  # serves on http://127.0.0.1:8899/
+./setup_pixal3d.sh                         # once: env + weights (~23 GB)
+.venv/bin/python -m fermi3d.webapp.server  # binds 0.0.0.0:8899 — see "Exposing it on your network"
 ```
+
+> **Do not use `uv run` or `uv sync` against `.venv` once setup has run.** `uv run` syncs to
+> `uv.lock` by default, and `setup_legacy.sh` step 2 installs the vendor packages (ben3, depth-pro-2,
+> idol) plus open3d/scikit-image/opencv/trimesh **outside the lock** — so a sync uninstalls all
+> of them: 132 packages with `--extra dev`, still 91 with `--extra legacy`. Call the venv's
+> binaries directly (`.venv/bin/...`), or pass `uv run --no-sync`.
 
 - Drop one or more photos; **Low-VRAM mode is on by default** (~7 GB peak instead of ~25 GB).
 - **Batch** (default): each photo becomes its own model. Tick **Fuse** to combine several photos
@@ -79,15 +124,18 @@ uv run python -m fermi3d.webapp.server  # serves on http://127.0.0.1:8899/
 ### Command line
 
 Dependencies are managed with [uv](https://docs.astral.sh/uv/): `pyproject.toml` + `uv.lock`
-pin the core environment, and `./setup.sh` runs `uv sync` against it.
+pin the *core* environment, and `./setup_legacy.sh` runs `uv sync` against it before layering the
+vendor packages on top with `uv pip install` (see the warning above — the lock does not
+describe what setup installs).
 
 ```bash
-uv sync --extra dev --extra legacy   # or just ./setup.sh, which also fetches weights
-uv run pytest -q                     # 141 CPU-only tests
+.venv/bin/python -m pytest -q    # 173 CPU-only tests
+.venv/bin/ruff check .           # lint
+.venv/bin/mypy                   # type check (src/fermi3d only)
 
 ./setup_da3.sh         # DA3 metric depth (Apache-2.0, the default) — separate env, numpy<2
 ./setup_pixal3d.sh     # Pixal3D: venv, torch cu132, CUDA extensions (~15 min)
-./setup.sh             # earlier stack: BEN3 + Depth Pro 2 (non-commercial depth)
+./setup_legacy.sh    # SUPERSEDED stack: BEN3 + Depth Pro 2 (non-commercial — see above)
 
 ./run_pixal3d.sh       # the 3D models — needs the GPU free; photos from in/ (or FERMI3D_SOURCE=dir)
 ./run_all.sh           # BEN3 cut-out + DA3 depth + point cloud/mesh
@@ -315,7 +363,8 @@ output's plausible metric range instead.
 
 ## Verified
 
-- 141 unit tests pass on CPU (`uv run pytest -q`).
+- 173 unit tests pass on CPU (`.venv/bin/python -m pytest -q`), and `ruff check .` plus `mypy`
+  are clean over `src/fermi3d`.
 - Full BEN3 → DA3 → unproject chain ran end to end on CPU on a real Fermi photo: clean cut-out,
   metric depth (median 1.25 m, sky excluded via DA3's own sky mask), point cloud **and** Poisson
   mesh written, and a depth map whose contrast was inspected visually.
@@ -337,6 +386,27 @@ showcase/serve.sh start          # serves on 8899, prints local + LAN URLs
 showcase/serve.sh stop|status|logs
 ```
 
+### Exposing it on your network
+
+The server binds **0.0.0.0 by default** — deliberately, so a phone on the same Wi-Fi can reach
+the page and upload. `showcase/serve.sh` passes `--host 0.0.0.0` explicitly and prints the LAN URL.
+
+**There is no authentication and no Origin/CSRF check.** Anyone who can route to the port can:
+
+- upload photos (40 MB each, `POST /api/upload`),
+- **delete any job and its GLB and staged uploads** (`POST /api/job/<id>/delete`), and
+- occupy the GPU, since every submit is gated on free VRAM and runs serially.
+
+A page you visit in any browser can POST to `http://<lan-ip>:8899/...` without a preflight, so the
+delete endpoint is reachable from the open internet only as far as your router forwards it — but
+from any device on the LAN it is one `fetch` away. This is a considered trade for a trusted home
+network, not an oversight; if that ever stops being true, the two levers are `--host 127.0.0.1`
+(put it behind a reverse proxy you control) or a shared token checked in `http_api.dispatch`.
+
+What *is* enforced regardless of who is calling: uploads must decode as JPEG/PNG/WebP under 40 MB,
+model downloads are contained to `models_dir` by path (not by string prefix), request bodies are
+capped at 48 MB, and directory listings are refused.
+
 The layout of the code behind it (all under `src/fermi3d/webapp/`), dependencies pointing inward:
 
 - `jobs.py` — the domain: immutable `Job` records and the legal transition table.
@@ -344,10 +414,13 @@ The layout of the code behind it (all under `src/fermi3d/webapp/`), dependencies
 - `store.py` — job store: journal-before-mutate writes, corrupt-proof projection.
 - `gpu.py` — free-VRAM probe (port) + `nvidia-smi` adapter; measured gate thresholds.
 - `doctor.py` — environment preflight (venv, vendor, patch state, weights, rembg
-  licence, VRAM, torch arch kernels, natten); runs at boot, served at `/api/health`.
+  licence, VRAM, torch arch kernels, natten); runs at boot, served at `/api/health`,
+  runnable standalone as `python -m fermi3d.webapp.doctor`, and its fast
+  filesystem-only subset (`blocking_gaps`) gates every submit.
 - `multiview.py` — synthesizes the posed `transforms.json` the multi-view path needs.
 - `runner.py` — Pixal3D subprocess adapter (port + real impl).
-- `service.py` — orchestration: submit gate, serial worker, post-processing.
+- `service.py` — orchestration: submit gate (environment gaps first, then free VRAM),
+  serial worker, post-processing.
 - `http_api.py` — pure request dispatch (testable without sockets).
 - `server.py` — the stdlib HTTP shell wiring it all together.
 
@@ -375,7 +448,7 @@ Two details worth knowing:
 fermi3d/
 ├── pyproject.toml          # uv project: core deps, dev/legacy extras, cu128 torch index
 ├── uv.lock                 # locked resolution (uv sync reproduces the env exactly)
-├── setup.sh                # earlier stack: BEN3 + Depth Pro 2 (non-commercial — see above)
+├── setup_legacy.sh       # SUPERSEDED stack: BEN3 + Depth Pro 2 (non-commercial)
 ├── setup_da3.sh            # DA3 metric depth (Apache-2.0)
 ├── setup_pixal3d.sh        # current stack: venv, torch cu132, CUDA extensions
 ├── run_pixal3d.sh          # serial Pixal3D run, one process per photo
@@ -386,7 +459,7 @@ fermi3d/
 ├── src/fermi3d/            # typed pipeline: ports/adapters/pipeline/report/retexture
 │   └── webapp/             # photo->3D web app: jobs/journal/store/gpu/doctor/
 │                           #   multiview/runner/service/http_api/server
-├── tests/                  # 141 CPU-only tests
+├── tests/                  # 173 CPU-only tests
 ├── showcase/               # web front end
 │   ├── index.html          # upload + job queue + model gallery (model-viewer)
 │   ├── serve.py            # thin entry point over fermi3d.webapp.server
@@ -432,7 +505,7 @@ what doesn't:
   ~27 GB for standard. Smaller cards: low-VRAM mode only. The doctor tells you
   which mode fits before you submit.
 - **Linux + systemd** for `serve.sh` (the UI works without it — run
-  `uv run python -m fermi3d.webapp.server` directly). Windows/macOS are untested;
+  `.venv/bin/python -m fermi3d.webapp.server` directly). Windows/macOS are untested;
   the CUDA extension builds assume a Linux toolchain.
 - **natten cannot build for sm_120** (and ships no wheels elsewhere either); NAF
   upsampling stays off, costing slightly softer high-res detail. The doctor warns.

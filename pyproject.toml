@@ -13,9 +13,25 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
+    # Lint + type check. Neither ran before: the source carried 10 `# type: ignore`
+    # comments, so a checker had been used by hand, but nothing in the repo enforced
+    # it and the ignores were never re-verified.
+    #
+    #   uv run ruff check . && uv run mypy
+    #
+    # DO NOT `uv sync` this environment to install them. .venv was built by
+    # setup_legacy.sh with the vendor packages (ben3, depth-pro-2, idol) and the full
+    # legacy stack, and uv.lock does not describe that: `uv sync --extra dev`
+    # uninstalls 132 packages (torch, every nvidia-* wheel, transformers,
+    # open3d, opencv, scipy, matplotlib) and `--extra dev --extra legacy` still
+    # uninstalls 91. Install additively instead:
+    #
+    #   uv pip install --python .venv/bin/python ruff mypy
+    "ruff>=0.16",
+    "mypy>=1.11",
 ]
 # The earlier BEN3 + Depth Pro 2 stack. Kept lockable so the cu128 torch pin is recorded;
-# the vendor-local packages (BEN3, ml-depth-pro-2, idol-sdk) are installed by setup.sh
+# the vendor-local packages (BEN3, ml-depth-pro-2, idol-sdk) are installed by setup_legacy.sh
 # because they live in gitignored vendor/ checkouts.
 legacy = [
     "torch==2.11.0+cu128",
@@ -46,3 +62,44 @@ torchvision = [{ index = "pytorch-cu128" }]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+# tests/ imports webapp_fakes as a top-level module (pytest puts tests/ on sys.path).
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# E/F/W correctness, I import order, UP pyupgrade, B bugbear, C4 comprehensions,
+# SIM simplify, RET returns, RUF ruff-native (incl. RUF100 for stale noqa),
+# N naming — the module already carries `# noqa: N802 — stdlib naming`, so the
+# rule was intended and simply never wired up.
+select = ["E", "F", "W", "I", "UP", "B", "C4", "SIM", "RET", "RUF", "N", "BLE"]
+
+[tool.ruff.lint.per-file-ignores]
+# Test modules legitimately re-import fixtures/helpers for readability at use site.
+"tests/*" = ["F401"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "tests"
+files = ["src/fermi3d"]
+# Explicit, not `strict = true`: strict also demands typed annotations on every
+# decorator and disallows the `dict[str, Any]` that JSON responses genuinely need.
+# These are the checks that catch real defects rather than style.
+warn_unused_ignores = true      # a stale `# type: ignore` is itself a defect
+warn_redundant_casts = true
+warn_unreachable = true
+no_implicit_optional = true
+strict_equality = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
+check_untyped_defs = true
+
+# The vendored model packages ship no py.typed marker and two of them
+# (ben3, depth_pro_2) live in gitignored checkouts installed by setup_legacy.sh, so
+# their imports are unresolvable here by construction. Silence the import only;
+# attributes reached through them stay unchecked.
+[[tool.mypy.overrides]]
+module = ["ben3.*", "depth_pro_2.*", "depth_anything_3.*", "open3d.*"]
+ignore_missing_imports = true

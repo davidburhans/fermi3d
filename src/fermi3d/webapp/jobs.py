@@ -19,7 +19,7 @@ import uuid
 from dataclasses import dataclass, replace
 
 
-class JobStatus(str, enum.Enum):
+class JobStatus(str, enum.Enum):  # noqa: UP042 — str-Enum, not StrEnum: see the docstring below
     """Lifecycle of one conversion request.
 
     ``str`` subclass so JSON serialization is the bare value ("queued"), which
@@ -127,11 +127,21 @@ def job_to_dict(job: Job) -> dict[str, object]:
 
 
 def job_from_dict(record: dict[str, object]) -> Job:
-    """Inverse of :func:`job_to_dict`; raises KeyError on a malformed record."""
+    """Inverse of :func:`job_to_dict`; raises KeyError on a malformed record.
+
+    ``photos`` is validated rather than cast: a journal line edited by hand into
+    a non-list would otherwise raise a bare TypeError deep inside tuple().
+    """
+    raw_photos = record["photos"]
+    if not isinstance(raw_photos, list):
+        raise ValueError(
+            f"job record 'photos' must be a list of tokens; got "
+            f"{type(raw_photos).__name__} = {raw_photos!r}"
+        )
     return Job(
         id=str(record["id"]),
         kind=str(record["kind"]),
-        photos=tuple(str(p) for p in record["photos"]),  # type: ignore[arg-type]
+        photos=tuple(str(p) for p in raw_photos),
         low_vram=bool(record["low_vram"]),
         status=JobStatus(str(record["status"])),
         created=float(record["created"]),  # type: ignore[arg-type]

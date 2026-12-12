@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from http import HTTPStatus
 from typing import Any
 
+from .doctor import CheckResult
 from .jobs import Job
 from .service import ConversionService
 
@@ -81,8 +82,9 @@ def dispatch(method: str, path: str, service: ConversionService,
 def _dispatch(method: str, path: str, service: ConversionService,
               body: bytes, headers: dict[str, str], context: dict[str, object]) -> ApiResult:
     if path == "/api/health" and method == "GET":
-        doctor = context.get("doctor", [])
-        return ApiResult(HTTPStatus.OK, {"checks": [c.to_dict() for c in doctor]})
+        raw = context.get("doctor") or []
+        checks: list[CheckResult] = raw if isinstance(raw, list) else []
+        return ApiResult(HTTPStatus.OK, {"checks": [c.to_dict() for c in checks]})
     if path == "/api/upload" and method == "POST":
         return _upload(service, body, headers)
     if path == "/api/jobs" and method == "POST":

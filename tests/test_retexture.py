@@ -95,7 +95,6 @@ def _build_webp_glb() -> bytes:
         ],
         "bufferViews": views,
         "buffers": [{"byteLength": len(blob)}],
-        "bufferViews": views,
         "images": [
             {"bufferView": base_view, "mimeType": "image/webp"},
             {"bufferView": rough_view, "mimeType": "image/webp"},

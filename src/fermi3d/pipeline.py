@@ -15,14 +15,15 @@ import dataclasses
 import json
 import time
 import traceback
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 from .adapters.unproject_builder import UnprojectSurfaceBuilder
 from .config import PipelineConfig
 from .geometry import depth_stats
-from .imaging import Photo, collect_photos, load_photo, save_rgba
+from .imaging import collect_photos, load_photo, save_rgba
 from .ports import DepthEstimate, DepthEstimator, ForegroundSegmenter, SurfaceBuilder, SurfaceModel
 
 
@@ -115,7 +116,7 @@ class Pipeline:
                 for builder in self.builders
             )
             return PhotoResult(photo.name, time.monotonic() - started, depth, surfaces, summary)
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — one bad photo must not kill the whole batch
             traceback.print_exc()
             return PhotoResult(
                 source.stem,

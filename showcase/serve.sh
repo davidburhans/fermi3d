@@ -23,7 +23,7 @@ case "$cmd" in
   start)
     if [[ ! -x "$PYTHON" ]]; then
       echo "serve.sh: no virtualenv at $ROOT/.venv." >&2
-      echo "  Run 'uv sync --extra dev' (or ./setup.sh) first, or start directly:" >&2
+      echo "  Run 'uv sync --extra dev' first, or start directly:" >&2
       echo "    uv run python -m fermi3d.webapp.server" >&2
       exit 1
     fi

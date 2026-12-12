@@ -139,5 +139,5 @@ def _resize_to(array: npt.NDArray[Any], shape: tuple[int, ...]) -> npt.NDArray[A
     height, width = shape[0], shape[1]
     channels = array.shape[2] if array.ndim == 3 else 1
     mode = "L" if channels == 1 else ("RGBA" if channels == 4 else "RGB")
-    resized = Image.fromarray(array, mode=mode).resize((width, height), Image.BILINEAR)
+    resized = Image.fromarray(array, mode=mode).resize((width, height), Image.Resampling.BILINEAR)
     return np.asarray(resized)

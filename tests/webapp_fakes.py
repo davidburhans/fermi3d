@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 from PIL import Image
@@ -61,8 +62,23 @@ def tiny_png_bytes() -> bytes:
     return buf.getvalue()
 
 
+class BrokenEnvironment:
+    """Readiness port standing in for a checkout missing part of its stack.
+
+    Mirrors doctor.blocking_gaps: returns the names of the pieces that are not
+    installed. Callables (not a list) because that is the port's shape.
+    """
+
+    def __init__(self, gaps: list[str]) -> None:
+        self.gaps = gaps
+
+    def __call__(self) -> list[str]:
+        return list(self.gaps)
+
+
 def make_service(tmp_path: Path, probe: GpuVramProbe | None = None,
-                 runner: FakeRunner | None = None) -> ConversionService:
+                 runner: FakeRunner | None = None,
+                 readiness: Callable[[], list[str]] | None = None) -> ConversionService:
     config = ServiceConfig(
         data_dir=tmp_path / "data",
         models_dir=tmp_path / "models",
@@ -70,5 +86,6 @@ def make_service(tmp_path: Path, probe: GpuVramProbe | None = None,
     )
     store = JobStore(config.data_dir)
     return ConversionService(
-        config, store, probe or FakeProbe(), runner or FakeRunner()
+        config, store, probe or FakeProbe(), runner or FakeRunner(),
+        readiness=readiness,
     )

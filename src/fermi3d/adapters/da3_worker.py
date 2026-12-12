@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Any
 
 
-def build_intrinsics(width: int, height: int, focal_px: float | None) -> "object | None":
+def build_intrinsics(width: int, height: int, focal_px: float | None) -> object | None:
     """Assemble DA3's ``(1, 3, 3)`` intrinsics from a focal length, if we know one.
 
     Passing known intrinsics keeps DA3 from re-estimating a focal length we already have from
@@ -46,10 +47,8 @@ def run(image: Path, out: Path, weights: Path, device: str, process_res: int,
         focal_px: float | None) -> None:
     """Estimate metric depth for one image and persist it."""
     import numpy as np
-    import torch
-    from PIL import Image, ImageOps
-
     from depth_anything_3.api import DepthAnything3
+    from PIL import Image, ImageOps
 
     with Image.open(image) as opened:
         ImageOps.exif_transpose(opened, in_place=True)
@@ -80,7 +79,9 @@ def run(image: Path, out: Path, weights: Path, device: str, process_res: int,
         )
 
     out.parent.mkdir(parents=True, exist_ok=True)
-    payload: dict[str, object] = {"depth": depth}
+    # Any, not object: savez_compressed(**payload) needs values mypy can see are
+    # array-like, and the members are numpy scalars/arrays of differing types.
+    payload: dict[str, Any] = {"depth": depth}
     for name in ("conf", "sky"):
         value = getattr(prediction, name, None)
         if value is not None:

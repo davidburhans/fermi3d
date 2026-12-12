@@ -24,7 +24,10 @@ cd "$(dirname "$0")"
 
 VENV=.venv-pixal3d
 PY="$VENV/bin/python"
-export CUDA_HOME="${CUDA_HOME:-/opt/cuda}"
+# CUDA_HOME is resolved, not assumed: /opt/cuda is this machine's layout and is
+# wrong on most boxes (Debian/Ubuntu use /usr/local/cuda-13.x). See cuda_env.sh.
+source "$(dirname "$0")/cuda_env.sh"
+export CUDA_HOME="$(resolve_cuda_home)"
 
 # Build the CUDA extensions for THIS machine's GPU. The old hardcoded "12.0"
 # only worked on Blackwell (RTX 5090); on any other card the extensions would
@@ -41,12 +44,21 @@ fi
 export TORCH_CUDA_ARCH_LIST="$FERMI3D_CUDA_ARCH"
 export MAX_JOBS="${MAX_JOBS:-8}"
 
+# Verify the toolkit before spending fifteen minutes on extension builds.
 # torch's cpp_extension HARD-FAILS when nvcc's major differs from torch's CUDA
-# major; the cu132 index below is chosen for a CUDA 13.x toolkit. Warn loudly
-# instead of letting eight build steps fail one by one.
+# major, and fails outright when there is no nvcc at all.
 NVCC_VERSION="$("$CUDA_HOME/bin/nvcc" --version 2>/dev/null | tail -1 | awk '{print $5}')"
 NVCC_MAJOR="${NVCC_VERSION%%.*}"
-if [[ -n "$NVCC_MAJOR" && "$NVCC_MAJOR" != "13" ]]; then
+if [[ -z "$NVCC_VERSION" ]]; then
+  # A missing toolkit used to pass silently into eight builds that each failed
+  # with a different error. Say it once, here, with the fix.
+  echo "WARNING: no nvcc at $CUDA_HOME/bin/nvcc." >&2
+  echo "         The extension builds below need a CUDA 13.x toolkit. Install one," >&2
+  echo "         or point CUDA_HOME at it: CUDA_HOME=/usr/local/cuda-13.0 ./setup_pixal3d.sh" >&2
+elif [[ "$NVCC_MAJOR" != "13" ]]; then
+  # torch's cpp_extension HARD-FAILS when nvcc's major differs from torch's CUDA
+  # major; the cu132 index below is chosen for a CUDA 13.x toolkit. Warn loudly
+  # instead of letting eight build steps fail one by one.
   echo "WARNING: $CUDA_HOME/bin/nvcc is CUDA $NVCC_VERSION but the torch cu132 build" >&2
   echo "         expects major 13. The extension builds below will fail on a major" >&2
   echo "         mismatch. Install a CUDA 13.x toolkit or point CUDA_HOME at one." >&2

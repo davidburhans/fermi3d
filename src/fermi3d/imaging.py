@@ -77,7 +77,7 @@ def read_exif_focal_35mm(image: Image.Image) -> float | None:
     try:
         exif = image.getexif()
         value = exif.get_ifd(0x8769).get(0xA405)  # Exif IFD -> FocalLengthIn35mmFilm
-    except Exception:
+    except Exception:  # noqa: BLE001 — absent or malformed EXIF is the common case, not an error
         return None
     return float(value) if isinstance(value, (int, float)) and value > 0 else None
 
@@ -96,7 +96,7 @@ def downscale(array: Uint8Array, max_side: int) -> tuple[Uint8Array, float]:
 
     factor = max_side / float(max(width, height))
     resized = Image.fromarray(array).resize(
-        (max(1, round(width * factor)), max(1, round(height * factor))), Image.LANCZOS
+        (max(1, round(width * factor)), max(1, round(height * factor))), Image.Resampling.LANCZOS
     )
     return np.asarray(resized), resized.width / float(width)
 
@@ -126,13 +126,14 @@ def load_photo(source: Path, max_side: int = 0) -> Photo:
         focal_35mm = read_exif_focal_35mm(opened)
         array = np.asarray(opened.convert("RGB"))
 
-    scale = 1.0
     if max_side > 0:
-        array, scale = downscale(array, max_side)
+        # The scale factor is deliberately discarded — see the note below: the
+        # resize is already accounted for by passing the resized dimensions.
+        array, _ = downscale(array, max_side)
 
     # focal_px_from_35mm scales with the image diagonal in *pixels*, so passing the resized
-    # dimensions already yields focal length in resized pixels. Do NOT multiply by `scale`
-    # again -- that double-counts the resize and shrinks the point cloud.
+    # dimensions already yields focal length in resized pixels. Do NOT multiply by the
+    # downscale factor again -- that double-counts the resize and shrinks the point cloud.
     focal_px = (
         focal_px_from_35mm(array.shape[1], array.shape[0], focal_35mm) if focal_35mm else None
     )

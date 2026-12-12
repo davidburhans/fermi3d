@@ -17,6 +17,7 @@ Example:
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -124,7 +125,7 @@ class Pixal3DRunner:
             [str(self._root / "vendor" / "TRELLIS.2"), str(self._root / "vendor" / "Pixal3D")]
             + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
         )
-        env.setdefault("CUDA_HOME", "/opt/cuda")
+        env.setdefault("CUDA_HOME", self._cuda_home())
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         # flash_attn cannot be built for sm_120 here; prefer it only if importable.
         if "ATTN_BACKEND" not in env:
@@ -136,6 +137,25 @@ class Pixal3DRunner:
         if "FERMI3D_NO_NAF" not in env and not self._can_import("natten"):
             env["FERMI3D_NO_NAF"] = "1"
         return env
+
+    def _cuda_home(self) -> str:
+        """CUDA toolkit root: explicit env, then the usual locations, then nvcc on PATH.
+
+        ``/opt/cuda`` alone was simply wrong on any box that installed the toolkit
+        elsewhere (Debian/Ubuntu use /usr/local/cuda-13.x), and torch reads
+        CUDA_HOME when it rebuilds a CUDA op at run time. Mirrors resolve_cuda_home
+        in cuda_env.sh, which the shell entry points share.
+        """
+        override = os.environ.get("CUDA_HOME")
+        if override:
+            return override
+        for candidate in ("/usr/local/cuda", "/usr/local/cuda-13", "/opt/cuda"):
+            if (Path(candidate) / "bin" / "nvcc").exists():
+                return candidate
+        located = shutil.which("nvcc")
+        if located:
+            return str(Path(located).resolve().parent.parent)
+        return "/opt/cuda"
 
     def _can_import(self, module: str) -> bool:
         """Cached `python -c "import <module>"` probe against the pixal3d venv."""
@@ -161,7 +181,7 @@ class Pixal3DRunner:
                 command, capture_output=True, text=True,
                 timeout=self._timeout, env=self._env(), cwd=str(self._root),
             )
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
             return RunResult(False, None, f"timed out after {self._timeout}s", time.time() - start, -1)
         except OSError as exc:
             return RunResult(False, None, f"could not start inference: {exc}", time.time() - start, -1)

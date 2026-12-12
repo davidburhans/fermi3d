@@ -7,7 +7,6 @@ from pathlib import Path
 from fermi3d.webapp.http_api import dispatch
 from fermi3d.webapp.jobs import JobStatus
 from fermi3d.webapp.service import ConversionService
-
 from webapp_fakes import make_service, tiny_png_bytes
 
 
@@ -88,6 +87,7 @@ def test_repush_reports_per_entry_failures(tmp_path: Path) -> None:
 def test_delete_route(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     import json as _json
+
     from webapp_fakes import tiny_png_bytes as png
 
     token = service.stage_upload("p.png", png())
@@ -103,8 +103,9 @@ def test_delete_route(tmp_path: Path) -> None:
 def test_delete_running_job_is_400(tmp_path: Path) -> None:
     service = make_service(tmp_path)
     import json as _json
-    from webapp_fakes import tiny_png_bytes as png
+
     from fermi3d.webapp.jobs import JobStatus
+    from webapp_fakes import tiny_png_bytes as png
 
     token = service.stage_upload("p.png", png())
     job = service.submit(tokens=(token,), mode="batch", low_vram=True, client_id="d2")[0]

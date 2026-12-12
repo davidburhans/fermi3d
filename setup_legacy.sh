@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
-# One-time setup: uv-managed virtualenv, torch, model code, and weights. Needs no GPU.
+# SUPERSEDED STACK: BEN3 segmentation + Depth Pro 2 depth + idol surfaces.
+# Depth Pro 2 is Apple-AMLR (no commercial use) and idol needs FLUX.2-dev's VAE
+# (BFL non-commercial), so this is NOT the stack to use for anything commercial.
 #
-# Usage: ./setup.sh
+# The current stack is Pixal3D: run ./setup_pixal3d.sh instead. This file used to
+# be named setup.sh, which made it the most obvious thing to run on a fresh clone
+# and installed the licence-disqualified pipeline. Renamed so the name matches.
+#
+# One-time setup for the legacy env: uv venv, torch, model code, weights. No GPU.
+#
+# Usage: ./setup_legacy.sh
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -48,6 +56,9 @@ hf download speridlabs/idol --local-dir weights/idol || echo "  (idol weights sk
 
 echo
 echo "Setup complete. Verify with:"
-echo "  uv run pytest -q"
+# NOT `uv run pytest`: uv run syncs to uv.lock, and step 2 installed open3d,
+# scikit-image, opencv, trimesh and the three vendor packages OUTSIDE that lock.
+# A sync here would uninstall them (132 packages with --extra dev).
+echo "  .venv/bin/python -m pytest -q"
 echo "Then, once the GPU is free:"
 echo "  ./run_all.sh"

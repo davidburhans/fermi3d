@@ -26,7 +26,6 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 from .jobs import Job, JobStatus, job_from_dict, job_to_dict, new_job
 from .journal import JobJournal

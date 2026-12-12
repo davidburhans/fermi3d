@@ -12,9 +12,9 @@ Example:
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
-from typing import Any
 import numpy.typing as npt
 
 from ..geometry import (
@@ -55,7 +55,7 @@ def write_ply(path: Path, points: FloatArray, colours: npt.NDArray[np.uint8]) ->
 
 def poisson_mesh(
     points: FloatArray, colours: npt.NDArray[np.uint8]
-) -> tuple[npt.Any, str | None]:
+) -> tuple[Any, str | None]:
     """Reconstruct a closed surface from a point cloud via Open3D's Poisson method.
 
     Returns ``(mesh, None)`` on success and ``(None, reason)`` otherwise, so a failed surface
@@ -87,11 +87,17 @@ def poisson_mesh(
 
     try:
         mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(cloud, depth=9)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — Open3D's failure modes are many; the last line is reported per-photo
         return None, f"Poisson reconstruction failed: {str(exc).splitlines()[-1][:160]}"
 
-    densities = np.asarray(densities)
-    mesh.remove_vertices_by_mask(densities < np.quantile(densities, 0.02))
+    # Rebind to a new name with an explicit dtype: assigning the converted array
+    # back onto Open3D's return value conflicts with the type mypy inferred from
+    # the tuple unpack, and np.quantile has no overload for the result.
+    density_values = np.asarray(densities, dtype=np.float64)
+    density_mask = density_values < np.quantile(density_values, 0.02)
+    # open3d's own py.typed stubs declare Sequence[bool]; the runtime takes a
+    # numpy mask, which is the documented usage every Poisson run here uses.
+    mesh.remove_vertices_by_mask(density_mask)  # type: ignore[arg-type]
     mesh.remove_degenerate_triangles()
     mesh.remove_unreferenced_vertices()
     mesh.compute_vertex_normals()
@@ -115,7 +121,7 @@ def _ensure_normals(cloud: Any, points: FloatArray, o3d: Any) -> str | None:
     for search in attempts:
         try:
             cloud.estimate_normals(search_param=search)
-        except Exception:
+        except Exception:  # noqa: BLE001 — a search param Open3D rejects is expected; try the next
             continue
         if cloud.has_normals():
             return None
@@ -203,6 +209,6 @@ class UnprojectSurfaceBuilder:
 
         path = out_dir / f"{name}_mesh.ply"
         path.parent.mkdir(parents=True, exist_ok=True)
-        if not o3d.io.write_triangle_mesh(str(path), mesh):
+        if not o3d.io.write_triangle_mesh(path, mesh):
             return None, "open3d refused to write the mesh file"
         return path, None
