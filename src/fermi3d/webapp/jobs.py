@@ -40,7 +40,11 @@ class JobStatus(str, enum.Enum):  # noqa: UP042 — str-Enum, not StrEnum: see t
 ALLOWED_TRANSITIONS: dict[JobStatus, frozenset[JobStatus]] = {
     JobStatus.UPLOADED: frozenset({JobStatus.QUEUED, JobStatus.REJECTED}),
     JobStatus.QUEUED: frozenset({JobStatus.RUNNING, JobStatus.REJECTED}),
-    JobStatus.RUNNING: frozenset({JobStatus.DONE, JobStatus.FAILED, JobStatus.REJECTED}),
+    # RUNNING -> QUEUED is the OOM retry: the run started, exhausted the card and
+    # produced nothing, so it goes back in the queue at a smaller cascade. Guarded
+    # by Job.resolution, which is only ever lowered once.
+    JobStatus.RUNNING: frozenset({JobStatus.DONE, JobStatus.FAILED, JobStatus.REJECTED,
+                                  JobStatus.QUEUED}),
     JobStatus.DONE: frozenset(),
     JobStatus.FAILED: frozenset({JobStatus.QUEUED}),
     JobStatus.REJECTED: frozenset({JobStatus.QUEUED}),
@@ -66,6 +70,14 @@ class Job:
     client_id: str = ""      #: caller-supplied, makes submit idempotent (repush)
     error: str = ""
     model: str | None = None  #: file name under models/ once DONE
+    #: Free VRAM in MiB at the moment the run started. Recorded because an OOM
+    #: names this process's usage but never what ELSE was on the card, so without
+    #: it a later failure cannot be told apart from "something else was running".
+    vram_free_mib: int | None = None
+    #: Sparse-structure cascade this job is running at. None means Pixal3D's own
+    #: default (1536). Set to RETRY_RESOLUTION after an OOM so the retry happens
+    #: exactly once instead of looping.
+    resolution: int | None = None
 
 
 def new_job(
@@ -123,7 +135,27 @@ def job_to_dict(job: Job) -> dict[str, object]:
         "client_id": job.client_id,
         "error": job.error,
         "model": job.model,
+        "vram_free_mib": job.vram_free_mib,
+        "resolution": job.resolution,
     }
+
+
+def _optional_int(record: dict[str, object], key: str) -> int | None:
+    """Read an optional integer field, tolerating both absent and null.
+
+    Both diagnostic fields (vram_free_mib, resolution) postdate journals already
+    on disk, so their absence is normal and must not raise: a KeyError here would
+    make the store archive a perfectly good projection.
+    """
+    value = record.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int):
+        raise ValueError(
+            f"job record '{key}' must be an int or null; got "
+            f"{type(value).__name__} = {value!r}"
+        )
+    return value
 
 
 def job_from_dict(record: dict[str, object]) -> Job:
@@ -149,4 +181,7 @@ def job_from_dict(record: dict[str, object]) -> Job:
         client_id=str(record.get("client_id", "")),
         error=str(record.get("error", "")),
         model=record.get("model"),  # type: ignore[arg-type]
+        # Both are optional: journals written before they existed must still load.
+        vram_free_mib=_optional_int(record, "vram_free_mib"),
+        resolution=_optional_int(record, "resolution"),
     )

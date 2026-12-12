@@ -17,6 +17,7 @@ Example:
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -27,21 +28,34 @@ from typing import Protocol
 
 @dataclass(frozen=True)
 class RunResult:
-    """Outcome of one inference invocation."""
+    """Outcome of one inference invocation.
+
+    ``oom`` is decided from the FULL captured log in :meth:`Pixal3DRunner._execute`,
+    not from ``log_tail``: the tail is a window, so an OOM line pushed out of it by
+    trailing progress output would otherwise be missed and the retry skipped.
+    """
 
     ok: bool
     output: Path | None
     log_tail: str
     elapsed_seconds: float
     exit_code: int
+    oom: bool = False
 
 
 class InferenceRunner(Protocol):
-    """Driven port: turn staged photos into one GLB."""
+    """Driven port: turn staged photos into one GLB.
 
-    def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult: ...
+    ``resolution`` is the sparse-structure cascade. None means Pixal3D's own
+    default (1536); the service lowers it to :data:`RETRY_RESOLUTION` when a run
+    dies of OOM rather than failing outright.
+    """
 
-    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult: ...
+    def run_single(self, *, photo: Path, output: Path, low_vram: bool,
+                   resolution: int | None = None) -> RunResult: ...
+
+    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool,
+                   resolution: int | None = None) -> RunResult: ...
 
 
 #: Manual FOV (radians) for single-photo runs. Pixal3D's default FOV path uses
@@ -54,6 +68,56 @@ class InferenceRunner(Protocol):
 #: is CC-BY-NC-SA, which this project excludes — a non-positive or malformed
 #: FERMI3D_FOV falls back to the default rather than walking into that 404.
 DEFAULT_FOV_RADIANS = 0.2
+
+#: Stage banners Pixal3D prints: "[Pipeline] ...", "[Inference] ...", "[NAF] ...",
+#: "[ImageCond] ...", "[MoGe-2] ...", "[Done] ...".
+_STAGE_LINE = re.compile(r"^\[[A-Za-z][\w-]*\]")
+
+#: How much raw output to keep, and how many stage banners to keep beside it.
+MAX_LOG_LINES = 40
+MAX_STAGE_LINES = 30
+
+#: How a CUDA OOM announces itself. Matched against the captured log rather than
+#: the exit code: the process exits 1 for every failure mode alike.
+_OOM_MARKERS = ("CUDA out of memory", "torch.OutOfMemoryError", "HIP out of memory")
+
+
+def summarise_log(log: str) -> str:
+    """Keep the last of ``log`` PLUS every stage banner, so context survives.
+
+    A torch traceback runs to 40+ lines and would consume the whole tail by
+    itself, discarding the only record of which stage produced it. Observed
+    2026-12-11: a stored failure was 41 lines, 40 of them traceback, and none of
+    them said where the run died. Progress is kept additively alongside the tail
+    rather than filtering traceback frames out of it — the tempting alternative,
+    and the wrong one, because the final exception line is what you must not lose.
+
+    Example:
+        >>> summarise_log("[Pipeline] Loading\\nboom")
+        '--- stage progress ---\\n[Pipeline] Loading\\n--- last output ---\\nboom'
+    """
+    lines = log.splitlines()
+    tail = "\n".join(lines[-MAX_LOG_LINES:])
+    stages = [line for line in lines if _STAGE_LINE.match(line)][-MAX_STAGE_LINES:]
+    if not stages:
+        return tail
+    return "--- stage progress ---\n" + "\n".join(stages) + "\n--- last output ---\n" + tail
+
+
+def is_oom(log: str) -> bool:
+    """True when a run died exhausting GPU memory.
+
+    Example:
+        >>> is_oom("torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 3.7 GiB")
+        True
+    """
+    return any(marker in log for marker in _OOM_MARKERS)
+
+
+#: The cascade a run drops to when the default one does not fit. Pixal3D's default
+#: is 1536; 1024 is what --low_vram uses and the value the README recommends when
+#: sampling itself OOMs.
+RETRY_RESOLUTION = 1024
 
 
 class Pixal3DRunner:
@@ -77,11 +141,13 @@ class Pixal3DRunner:
         self._infer_mv = self._root / "vendor" / "Pixal3D" / "inference_mv.py"
         self._capability_cache: dict[str, bool] = {}
 
-    def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult:
-        command = self._command_single(photo, output, low_vram)
+    def run_single(self, *, photo: Path, output: Path, low_vram: bool,
+                   resolution: int | None = None) -> RunResult:
+        command = self._command_single(photo, output, low_vram, resolution)
         return self._execute(command, output)
 
-    def _command_single(self, photo: Path, output: Path, low_vram: bool) -> list[str]:
+    def _command_single(self, photo: Path, output: Path, low_vram: bool,
+                        resolution: int | None = None) -> list[str]:
         """Build the inference.py command line. Separate so tests assert on it
         without spawning an interpreter."""
         command = [
@@ -101,9 +167,12 @@ class Pixal3DRunner:
         command += ["--fov", str(fov)]
         if low_vram:
             command.append("--low_vram")
+        if resolution is not None:
+            command += ["--resolution", str(resolution)]
         return command
 
-    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult:
+    def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool,
+                   resolution: int | None = None) -> RunResult:
         command = [
             self._python, str(self._infer_mv),
             "--views_dir", str(views_dir),
@@ -112,6 +181,8 @@ class Pixal3DRunner:
         ]
         if low_vram:
             command.append("--low_vram")
+        if resolution is not None:
+            command += ["--resolution", str(resolution)]
         return self._execute(command, output)
 
     def _env(self) -> dict[str, str]:
@@ -188,5 +259,5 @@ class Pixal3DRunner:
         elapsed = time.time() - start
         log = (completed.stdout or "") + (completed.stderr or "")
         ok = completed.returncode == 0 and output.exists() and output.stat().st_size > 0
-        tail = "\n".join(log.splitlines()[-40:])
-        return RunResult(ok, output if ok else None, tail, elapsed, completed.returncode)
+        return RunResult(ok, output if ok else None, summarise_log(log), elapsed,
+                         completed.returncode, oom=is_oom(log))

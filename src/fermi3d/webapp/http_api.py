@@ -55,6 +55,11 @@ def job_json(job: Job) -> dict[str, Any]:
         "client_id": job.client_id,
         "error": job.error,
         "model": job.model,
+        # Both are diagnostic: free VRAM at the moment the run started is what
+        # tells a later OOM apart from contention, and resolution shows whether
+        # the job was retried at a smaller cascade.
+        "vram_free_mib": job.vram_free_mib,
+        "resolution": job.resolution,
     }
 
 

@@ -36,7 +36,7 @@ from PIL import Image, UnidentifiedImageError
 from .gpu import GpuVramProbe, VramGate
 from .jobs import KIND_FUSION, KIND_SINGLE, Job, JobStatus
 from .multiview import write_transforms
-from .runner import InferenceRunner, RunResult
+from .runner import RETRY_RESOLUTION, InferenceRunner, RunResult
 from .store import JobStore
 
 #: Uploads larger than this are refused before touching disk. Phone photos are
@@ -103,8 +103,12 @@ class ConversionService:
         for directory in (config.uploads_dir, config.models_dir):
             directory.mkdir(parents=True, exist_ok=True)
 
-    def _gate_result(self, low_vram: bool) -> tuple[bool, str]:
+    def _gate_result(self, low_vram: bool, free_mib: int | None = None) -> tuple[bool, str]:
         """(fits, reason) for one job: environment first, then free VRAM.
+
+        ``free_mib`` may be passed when the caller has already probed, so a run
+        records the same reading the gate judged instead of paying for a second
+        nvidia-smi.
 
         The environment check comes first on purpose. A fresh clone used to pass
         the VRAM gate, queue, and only then fail in the worker because
@@ -117,7 +121,28 @@ class ConversionService:
                 f"environment not ready: missing {', '.join(gaps)}. "
                 "Run ./setup_pixal3d.sh (installs all of it; ~23 GB, ~15 min)."
             )
-        return self._gate.check(self._probe, low_vram)
+        if free_mib is None:
+            return self._gate.check(self._probe, low_vram)
+        needed = self._gate.needed_mib(low_vram)
+        if free_mib < needed:
+            return False, (
+                f"not enough free VRAM: {free_mib} MiB free, ~{needed // 1000} GB needed "
+                f"({'low-VRAM' if low_vram else 'standard'} mode). "
+                "Check what holds the GPU: nvidia-smi --query-compute-apps=pid,used_memory "
+                "--format=csv"
+            )
+        return True, f"{free_mib} MiB free, ~{needed // 1000} GB needed: OK"
+
+    def _free_mib(self) -> int | None:
+        """Free VRAM in MiB, or None when the card cannot be queried.
+
+        A probe failure is not fatal here: the gate reports it properly. This only
+        records what the card looked like, and "unknown" is an honest answer.
+        """
+        try:
+            return self._probe.free_mib()
+        except Exception:  # noqa: BLE001 — a failed probe must not lose the run
+            return None
 
     # -- uploads -------------------------------------------------------------
 
@@ -328,11 +353,14 @@ class ConversionService:
         swallowed and the worker moves on.
         """
         try:
-            gate_ok, gate_reason = self._gate_result(job.low_vram)
+            free_mib = self._free_mib()
+            gate_ok, gate_reason = self._gate_result(job.low_vram, free_mib)
             if not gate_ok:
                 self._store.transition(job.id, JobStatus.REJECTED, error=gate_reason)
                 return
-            running = self._store.transition(job.id, JobStatus.RUNNING)
+            # Record the card's free memory at the moment the run starts: an OOM
+            # names this process's usage but never what else was resident.
+            running = self._store.transition(job.id, JobStatus.RUNNING, vram_free_mib=free_mib)
         except KeyError:
             return
         try:
@@ -347,16 +375,44 @@ class ConversionService:
         if result.ok and result.output is not None:
             model_name = self._postprocess(running, result.output)
             self._store.transition(running.id, JobStatus.DONE, model=model_name, error="")
+        elif self._should_retry_smaller(running, result):
+            return
         else:
             self._store.transition(
                 running.id, JobStatus.FAILED,
                 error=f"exit {result.exit_code} after {result.elapsed_seconds:.0f}s\n{result.log_tail}",
             )
 
+    def _should_retry_smaller(self, job: Job, result: RunResult) -> bool:
+        """Re-queue an OOMed run at a smaller cascade; True if that is what happened.
+
+        The VRAM gate admits a run against ONE measured peak, but sparse-3D memory
+        scales with the input's active-voxel count, not its pixel count — so a run
+        the gate cleared can still OOM. Observed 2026-12-11: a job needed ~29,860
+        MiB against a 27,000 MiB threshold and died in the sparse-structure decoder.
+
+        Retries exactly once. ``Job.resolution`` is only ever lowered, from None to
+        RETRY_RESOLUTION, so a second OOM fails instead of looping. The retry is
+        not guaranteed to fit: this buys a second attempt at half the cascade,
+        rather than promising a smaller model.
+        """
+        # result.oom comes from the full log, not the tail: the tail is a window.
+        if job.resolution is not None or not result.oom:
+            return False
+        self._store.transition(
+            job.id, JobStatus.QUEUED, resolution=RETRY_RESOLUTION,
+            error=(f"ran out of GPU memory at Pixal3D's default cascade "
+                   f"({self._free_mib()} MiB free when the run started); "
+                   f"retrying once at --resolution {RETRY_RESOLUTION}. "
+                   f"If it fails again, tick Low-VRAM mode."),
+        )
+        return True
+
     def _run_single(self, job: Job) -> RunResult:
         photo = self.upload_path(job.photos[0])
         output = self._config.models_dir / f"{job.id}.glb"
-        return self._runner.run_single(photo=photo, output=output, low_vram=job.low_vram)
+        return self._runner.run_single(photo=photo, output=output, low_vram=job.low_vram,
+                                       resolution=job.resolution)
 
     def _run_fusion(self, job: Job) -> RunResult:
         views_dir = self._config.data_dir / "views" / job.id
@@ -368,7 +424,8 @@ class ConversionService:
             names.append(name)
         write_transforms(views_dir, names)
         output = self._config.models_dir / f"{job.id}.glb"
-        return self._runner.run_fusion(views_dir=views_dir, output=output, low_vram=job.low_vram)
+        return self._runner.run_fusion(views_dir=views_dir, output=output, low_vram=job.low_vram,
+                                       resolution=job.resolution)
 
     def _postprocess(self, job: Job, glb: Path) -> str:
         """Rewrite textures to core formats so any viewer can open the result.

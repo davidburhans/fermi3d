@@ -186,6 +186,18 @@ Force it back with `FERMI3D_NO_NAF=0` if a working natten ever appears.
 themselves, so stop whatever holds it (`nvidia-smi --query-compute-apps=pid,used_memory
 --format=csv`) or use `--low_vram`.
 
+**A run that OOMs despite passing the gate.** The gate admits against ONE measured peak, but
+sparse-3D memory scales with the input's *active voxel count*, not its pixel count — so a run the
+gate cleared can still run out. On a CUDA OOM the job is automatically re-queued **once** at
+`--resolution 1024`, with the reason recorded on the job. A second OOM fails rather than looping;
+at that point, tick Low-VRAM mode.
+
+**Reading a failure.** Each job records the free VRAM at the moment its run started
+(`vram_free_mib`) and the cascade it ran at (`resolution`), both in `/api/jobs` — that is what
+tells "the gate was wrong" apart from "something else was on the card". The captured log keeps
+Pixal3D's `[Stage]` banners *alongside* the last 40 lines: a torch traceback runs to 40+ lines and
+would otherwise consume the entire tail, discarding the only record of which stage died.
+
 ## Development
 
 ```bash
