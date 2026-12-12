@@ -736,21 +736,46 @@ def test_old_journal_records_without_the_new_fields_still_load(tmp_path: Path) -
     assert job_from_dict(legacy).vram_free_mib is None
 
 
-def test_the_runner_never_overrides_the_cascade(tmp_path: Path) -> None:
-    """The service does not pass --resolution, so Pixal3D picks its own default.
+def test_both_modes_run_the_same_cascade(tmp_path: Path) -> None:
+    """--resolution is pinned so --low_vram cannot silently halve the output.
 
-    Pixal3D derives the cascade from --low_vram (1024) or 1536. Overriding it from
-    the service is what produced the silent quality downgrade, so the flag is gone
-    from the argv entirely.
+    Upstream defaults the cascade to `1024 if low_vram else 1536`, coupling output
+    quality to a memory-management flag. low_vram is purely model residency — every
+    self.low_vram branch in the pipeline is a to(device)/cpu() pair — so the
+    coupling buys nothing. Both modes must ask for the same resolution.
     """
-    from fermi3d.webapp.runner import Pixal3DRunner
+    from fermi3d.webapp.runner import CASCADE_RESOLUTION, Pixal3DRunner
 
     runner = Pixal3DRunner("/repo")
     photo, out = Path("/x/a.png"), Path("/x/a.glb")
     for low in (True, False):
         command = runner._command_single(photo, out, low)
-        assert "--resolution" not in command
+        assert command[-2:] == ["--resolution", str(CASCADE_RESOLUTION)]
         assert ("--low_vram" in command) is low
+
+
+def test_fusion_also_pins_the_cascade(tmp_path: Path) -> None:
+    """The multi-view entry point has the same upstream default and the same fix."""
+    import inspect
+
+    from fermi3d.webapp.runner import CASCADE_RESOLUTION, Pixal3DRunner
+
+    source = inspect.getsource(Pixal3DRunner.run_fusion)
+    assert "--resolution" in source and "CASCADE_RESOLUTION" in source
+
+
+def test_the_low_vram_vram_threshold_is_flagged_as_unvalidated() -> None:
+    """9,000 MiB was measured at a 1024 cascade; both modes now run 1536.
+
+    This test does not assert a replacement number — there is no measurement to
+    derive one from. It asserts the staleness cannot be silently forgotten: if
+    someone recalibrates, they must update this test and the comment together.
+    """
+    from fermi3d.webapp.gpu import VramGate
+
+    assert VramGate().low_vram_needed_mib == 9_000
+    doc = VramGate.__doc__ or ""
+    assert "1024" in doc or "PROVISIONAL" in doc.upper()
 
 
 def test_a_malformed_optional_int_is_rejected_with_its_value(tmp_path: Path) -> None:

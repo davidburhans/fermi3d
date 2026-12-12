@@ -152,11 +152,15 @@ fi
 echo "  attention backend: $ATTN_BACKEND" | tee -a "$LOG"
 
 # Refuse to start rather than OOM seven times. These thresholds are the measured peaks plus
-# headroom for the CUDA context and fragmentation: standard measured 24,730 MiB, low-VRAM measured
-# 6,844 MiB. The old 20,000 MiB figure came from upstream's "~18 GB" claim and would have let a
-# 24 GB card start a run that then died partway through mesh extraction.
+# headroom for the CUDA context and fragmentation: standard measured 24,730 MiB. The old 20,000
+# MiB figure came from upstream's "~18 GB" claim and would have let a 24 GB card start a run that
+# then died partway through mesh extraction.
+#
+# The low-VRAM figure is STALE: 6,844 MiB was measured against a 1024 cascade, and both modes now
+# run 1536 (see CASCADE_RESOLUTION in src/fermi3d/webapp/runner.py and RESOLUTION_ARGS below).
+# Keep these in step with VramGate in src/fermi3d/webapp/gpu.py — they drifted once already.
 free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1 | tr -d ' ')
-needed=27000
+needed=29500
 [[ "$*" == *--low_vram* ]] && needed=9000
 if [[ "${free_mib:-0}" -lt "$needed" ]]; then
   echo "" | tee -a "$LOG"
@@ -186,6 +190,18 @@ if [[ " $* " != *" --fov "* ]]; then
 fi
 echo "  FOV: ${FOV_ARGS[*]}" | tee -a "$LOG"
 
+# Pin the cascade. Upstream defaults it to `1024 if --low_vram else 1536`, which quietly halves
+# output resolution whenever low-VRAM mode is on. That coupling is not necessary — low_vram is
+# purely model residency (every self.low_vram branch in the pipeline is a to(device)/cpu() pair)
+# — and upstream documents `--low_vram --resolution 1536` as supported. Passing it here makes
+# quality a constant and the memory toggle only about where the weights live. An explicit
+# --resolution on the command line still wins.
+RESOLUTION_ARGS=()
+if [[ " $* " != *" --resolution "* ]]; then
+  RESOLUTION_ARGS=(--resolution "${FERMI3D_RESOLUTION:-1536}")
+fi
+echo "  cascade resolution: ${RESOLUTION_ARGS[*]:-<upstream default>}" | tee -a "$LOG"
+
 ok=0; failed=0
 for photo in "${photos[@]}"; do
   name="$(basename "${photo%.*}")"
@@ -199,7 +215,7 @@ for photo in "${photos[@]}"; do
     --image "$photo" \
     --output "$target" \
     --model_path "$MODEL" \
-    "${FOV_ARGS[@]}" "$@" 2>&1 | tee -a "$LOG"
+    "${FOV_ARGS[@]}" "${RESOLUTION_ARGS[@]}" "$@" 2>&1 | tee -a "$LOG"
 
   status=${PIPESTATUS[0]}
   elapsed=$((SECONDS - start))

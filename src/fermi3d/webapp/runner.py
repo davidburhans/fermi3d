@@ -107,6 +107,21 @@ def is_oom(log: str) -> bool:
     return any(marker in log for marker in _OOM_MARKERS)
 
 
+#: The sparse-structure cascade BOTH modes run at, passed explicitly.
+#:
+#: Upstream defaults this to `1024 if low_vram else 1536` (inference.py:253), which
+#: couples output quality to a memory-management flag. That coupling is not
+#: necessary: every `self.low_vram` branch in pixal3d_image_to_3d.py is a
+#: to(device)/cpu() pair around one stage, so low_vram is purely model residency and
+#: never touches sampling, guidance or resolution. Upstream documents the
+#: decoupling itself ("Force 1536 even in low-VRAM mode").
+#:
+#: Naming it here means the quality tier is a constant and the memory toggle only
+#: decides where the weights live. CAUTION: the low-VRAM VRAM gate was calibrated
+#: against a 1024 cascade (6,844 MiB peak) and is now unvalidated — see VramGate.
+CASCADE_RESOLUTION = 1536
+
+
 class Pixal3DRunner:
     """Adapter around vendor/Pixal3D/inference{,_mv}.py."""
 
@@ -152,6 +167,8 @@ class Pixal3DRunner:
         command += ["--fov", str(fov)]
         if low_vram:
             command.append("--low_vram")
+        # Explicit, so --low_vram cannot silently halve the output resolution.
+        command += ["--resolution", str(CASCADE_RESOLUTION)]
         return command
 
     def run_fusion(self, *, views_dir: Path, output: Path, low_vram: bool) -> RunResult:
@@ -163,6 +180,7 @@ class Pixal3DRunner:
         ]
         if low_vram:
             command.append("--low_vram")
+        command += ["--resolution", str(CASCADE_RESOLUTION)]
         return self._execute(command, output)
 
     def _env(self) -> dict[str, str]:

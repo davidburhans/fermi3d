@@ -135,8 +135,24 @@ nearly 7 GB higher, so the gates use the measured peaks plus headroom, not the d
 | standard | **24,730 MiB** | 87 s | no |
 | `--low_vram` | **6,844 MiB** | 112 s | yes |
 
-Low-VRAM mode uses the `1024` cascade instead of `1536` and a slightly softer base-colour texture,
-but equivalent topology (~926k triangles vs ~924k). **On a 16 GB card, use it.**
+**Both modes now run the 1536 cascade.** Upstream Pixal3D defaults the cascade to
+`1024 if --low_vram else 1536`, which quietly halves output resolution whenever low-VRAM mode is
+on. That coupling is not necessary — `low_vram` is purely model residency (every `self.low_vram`
+branch in the pipeline is a `to(device)`/`cpu()` pair) — and upstream documents
+`--low_vram --resolution 1536` as supported. So the cascade is pinned explicitly in both
+`run_pixal3d.sh` and the webapp, and quality no longer depends on the memory toggle.
+
+> ⚠️ **The 6,844 MiB figure above was measured against a 1024 cascade and no longer describes
+> low-VRAM mode.** The new peak is above it and below 24,730, and nothing has been measured inside
+> that range. The low-VRAM VRAM gate (9,000 MiB) is therefore stale and may admit a run that then
+> OOMs. It is deliberately left at the stale value rather than replaced with an invented number;
+> a low-VRAM job records `vram_free_mib`, so the first real run says exactly how far short it fell.
+
+To go back to the cheaper cascade, pass it explicitly: `./run_pixal3d.sh --low_vram --resolution
+1024`, or set `FERMI3D_RESOLUTION=1024`.
+
+Low-VRAM mode additionally uses a slightly softer base-colour texture, but equivalent topology
+(~926k triangles vs ~924k). **On a 16 GB card, use it.**
 
 The standard peak above is one photo. Across inputs it ranges 24,730 → ≥28,876 MiB, which is why the
 VRAM gate asks for 29,500 MiB rather than the calibration peak plus a small margin.

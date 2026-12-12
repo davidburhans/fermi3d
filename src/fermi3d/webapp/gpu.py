@@ -36,6 +36,19 @@ class VramGate:
     """
 
     standard_needed_mib: int = 29_500
+    #: PROVISIONAL AND PROBABLY TOO LOW — see below.
+    #:
+    #: 9,000 was measured against a 1024 cascade (6,844 MiB peak). Both modes now
+    #: run the 1536 cascade (CASCADE_RESOLUTION), so that measurement no longer
+    #: describes what low-VRAM mode does. The new peak is strictly greater than
+    #: 6,844 (activations grow with the decode grid, 64^3 -> 96^3) and strictly
+    #: less than 24,730 (models are still offloaded). No measurement falls inside
+    #: that interval, so any replacement number here would be invented rather than
+    #: derived — it is deliberately left at the stale value with this warning
+    #: attached instead.
+    #:
+    #: RECALIBRATE FROM THE FIRST REAL RUN: the job records vram_free_mib at start,
+    #: so a low-VRAM run that OOMs says exactly how far short it fell.
     low_vram_needed_mib: int = 9_000
 
     def needed_mib(self, low_vram: bool) -> int:
