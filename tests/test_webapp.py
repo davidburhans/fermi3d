@@ -413,6 +413,8 @@ def test_single_command_fov_nonpositive_falls_back_to_default(tmp_path: Path, mo
     """There is no MoGe escape hatch: the pinned repo is an empty hard-404 and
     NC-licensed, so a non-positive override falls back to the default instead of
     walking the job into a guaranteed failure 35 s in."""
+    from fermi3d.webapp.runner import DEFAULT_FOV_RADIANS
+
     monkeypatch.setenv("FERMI3D_FOV", "-1")
     cmd = _runner_for(tmp_path)._command_single(
         photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=False)
@@ -420,6 +422,8 @@ def test_single_command_fov_nonpositive_falls_back_to_default(tmp_path: Path, mo
 
 
 def test_single_command_fov_malformed_falls_back_to_default(tmp_path: Path, monkeypatch) -> None:
+    from fermi3d.webapp.runner import DEFAULT_FOV_RADIANS
+
     monkeypatch.setenv("FERMI3D_FOV", "banana")
     cmd = _runner_for(tmp_path)._command_single(
         photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=False)
