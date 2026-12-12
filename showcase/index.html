@@ -63,6 +63,8 @@
   .status.failed, .status.rejected { background: #402222; color: #ff9d9d; }
   td .err { color: #ff9d9d; font-size: 12px; max-width: 420px;
             white-space: pre-wrap; word-break: break-word; }
+  td .notice { color: var(--wait); font-size: 12px; max-width: 420px;
+               white-space: pre-wrap; word-break: break-word; }
   td button { background: var(--panel2); color: var(--text);
               border: 1px solid var(--border); border-radius: 6px;
               padding: 4px 10px; cursor: pointer; font-size: 13px; }
@@ -390,7 +392,7 @@ function renderJobs(jobs) {
       <td><span class="status ${j.status}">${j.status}</span>${
         j.status === 'running' ? ` <span class="hint" data-elapsed="${j.id}">${j.elapsed}s</span>` : ''}</td>
       <td>${j.low_vram ? 'low-VRAM' : 'standard'}</td>
-      <td>${j.error ? `<div class="err">${escapeHtml(j.error)}</div>` : ''}
+      <td>${j.error ? `<div class="${canRetry ? 'err' : 'notice'}">${escapeHtml(j.error)}</div>` : ''}
           ${canRetry ? `<button onclick="retryJob('${j.id}')">retry</button>` : ''}
           ${j.status === 'done' && j.model ? `<a href="/models/${j.model}" download>download</a>` : ''}
           ${canDelete ? `<button class="del" onclick="deleteJob('${j.id}')" title="delete job and its model files">delete</button>` : ''}</td>

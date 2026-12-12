@@ -223,6 +223,28 @@ const beforeEmpty = stats.detaches;
 renderGallery([]);
 check('empty list detaches every card', gallery.children.length === 0);
 
+// --- a note on a live job is not a failure -------------------------------------
+// An OOM retry writes its explanation into `error` while the job is still queued.
+// Painting that red made a job that went on to succeed look failed for two
+// minutes (2026-12-11 22:43). Only terminal states may render .err.
+renderJobs([job({ id: 'n1', status: 'queued', error: 'ran out of GPU memory; retrying' })]);
+check('queued job with a note uses .notice, not .err',
+  el('jobsArea').innerHTML.includes('class="notice"') &&
+  !el('jobsArea').innerHTML.includes('class="err"'),
+  el('jobsArea').innerHTML.slice(0, 160));
+renderJobs([job({ id: 'n1', status: 'running', error: 'ran out of GPU memory; retrying' })]);
+check('running job with a note uses .notice, not .err',
+  el('jobsArea').innerHTML.includes('class="notice"') &&
+  !el('jobsArea').innerHTML.includes('class="err"'));
+renderJobs([job({ id: 'n1', status: 'failed', error: 'boom' })]);
+check('failed job still uses .err',
+  el('jobsArea').innerHTML.includes('class="err"') &&
+  !el('jobsArea').innerHTML.includes('class="notice"'));
+renderJobs([job({ id: 'n1', status: 'done', error: '', model: 'n1.glb' })]);
+check('done job with no error renders neither',
+  !el('jobsArea').innerHTML.includes('class="err"') &&
+  !el('jobsArea').innerHTML.includes('class="notice"'));
+
 // --- error-text changes re-render the table ------------------------------------
 renderJobs([job({ id: 'e1', status: 'failed', error: 'boom' })]);
 const beforeErr = stats.innerHTMLSets.jobsArea;
