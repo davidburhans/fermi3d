@@ -9,6 +9,7 @@ Routes:
     GET  /api/jobs          all jobs, newest first
     GET  /api/job/<id>      one job
     POST /api/job/<id>/retry
+    POST /api/job/<id>/delete
     POST /api/repush        {jobs: [{client_id, tokens, mode, low_vram}]} bulk re-push
 
 The repush endpoint exists because the browser tab's memory is the recovery
@@ -84,6 +85,10 @@ def _dispatch(method: str, path: str, service: ConversionService,
     if path.startswith("/api/job/") and path.endswith("/retry") and method == "POST":
         job_id = path[len("/api/job/"):-len("/retry")]
         return ApiResult(HTTPStatus.OK, job_json(service.retry(job_id)))
+    if path.startswith("/api/job/") and path.endswith("/delete") and method == "POST":
+        job_id = path[len("/api/job/"):-len("/delete")]
+        service.delete(job_id)
+        return ApiResult(HTTPStatus.OK, {"deleted": job_id})
     if path.startswith("/api/job/") and method == "GET":
         job_id = path[len("/api/job/"):]
         job = service.get_job(job_id)

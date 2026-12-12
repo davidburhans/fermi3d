@@ -84,3 +84,30 @@ def test_repush_reports_per_entry_failures(tmp_path: Path) -> None:
     res = dispatch("POST", "/api/repush", service, payload)
     assert len(res.body["rejected"]) == 1
     assert "nope" in res.body["rejected"][0]["error"]
+
+def test_delete_route(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    import json as _json
+    from webapp_fakes import tiny_png_bytes as png
+
+    token = service.stage_upload("p.png", png())
+    sub = dispatch("POST", "/api/jobs", service, _json.dumps(
+        {"tokens": [token], "mode": "batch", "client_id": "d1"}).encode(),
+        {"Content-Type": "application/json"})
+    job_id = sub.body["jobs"][0]["id"]
+    res = dispatch("POST", f"/api/job/{job_id}/delete", service)
+    assert res.status == 200 and res.body == {"deleted": job_id}
+    assert service.get_job(job_id) is None
+
+
+def test_delete_running_job_is_400(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    import json as _json
+    from webapp_fakes import tiny_png_bytes as png
+    from fermi3d.webapp.jobs import JobStatus
+
+    token = service.stage_upload("p.png", png())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True, client_id="d2")[0]
+    service._store.transition(job.id, JobStatus.RUNNING)
+    res = dispatch("POST", f"/api/job/{job.id}/delete", service)
+    assert res.status == 400 and "running" in res.body["error"]

@@ -93,6 +93,20 @@ class JobStore:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def delete(self, job_id: str) -> None:
+        """Remove a job: journal tombstone FIRST, then the projection.
+
+        Same ordering rule as every mutation — the journal is the recovery
+        source of truth. Replay honours ``job.deleted`` tombstones, so a
+        restart cannot resurrect a deleted job.
+        """
+        with self._lock:
+            if job_id not in self._jobs:
+                raise KeyError(f"unknown job {job_id!r}")
+            self._journal.append({"event": "job.deleted", "id": job_id})
+            del self._jobs[job_id]
+            self._write_projection()
+
     def all_jobs(self) -> list[Job]:
         """All jobs, newest first."""
         with self._lock:
@@ -141,6 +155,11 @@ class JobStore:
                 jobs = {}
                 self._archive_corrupt_projection()
         for event in self._journal.replay():
+            if event.get("event") == "job.deleted":
+                # Tombstone: the job existed in earlier events but was deleted.
+                # Events are chronological, so popping here is order-safe.
+                jobs.pop(str(event.get("id", "")), None)
+                continue
             record = event.get("job")
             if not isinstance(record, dict):
                 continue

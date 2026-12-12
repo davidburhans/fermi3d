@@ -415,3 +415,66 @@ def test_single_command_fov_nonpositive_skips_flag(tmp_path: Path, monkeypatch) 
     cmd = _runner_for(tmp_path)._command_single(
         photo=tmp_path / "p.jpg", output=tmp_path / "o.glb", low_vram=False)
     assert "--fov" not in cmd
+
+
+# -- deletion ----------------------------------------------------------------------
+
+
+def test_delete_removes_job_and_files(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    # Fake a finished model file the way the worker would leave it.
+    model_file = tmp_path / "models" / f"{job.id}_core.glb"
+    model_file.write_bytes(b"glb")
+    # submit already queued it; QUEUED -> DONE is not legal, so go via RUNNING.
+    service._store.transition(job.id, JobStatus.RUNNING)
+    service._store.transition(job.id, JobStatus.DONE, model=model_file.name)
+
+    service.delete(job.id)
+    assert service.get_job(job.id) is None
+    assert not model_file.exists()
+    assert not list((tmp_path / "data" / "uploads").glob(f"{token}.*"))
+
+
+def test_delete_refuses_running_job(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    # submit already queued it (gate passes with FakeProbe's 30 GB); just run it.
+    service._store.transition(job.id, JobStatus.RUNNING)
+    with pytest.raises(ValueError, match="running"):
+        service.delete(job.id)
+    assert service.get_job(job.id) is not None
+
+
+def test_delete_keeps_uploads_shared_with_other_jobs(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job_a = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    job_b = service.submit(tokens=(token,), mode="batch", low_vram=True, client_id="b")[0]
+    service.delete(job_a.id)
+    # job_b still references the token: the staged file must survive.
+    assert service.upload_path(token).exists()
+    assert service.get_job(job_b.id) is not None
+
+
+def test_deleted_job_stays_deleted_across_restart(tmp_path: Path) -> None:
+    """The tombstone is journaled, so replay must not resurrect the job."""
+    data = tmp_path / "data"
+    service = make_service(tmp_path)
+    token = service.stage_upload("p.png", tiny_png_bytes())
+    job = service.submit(tokens=(token,), mode="batch", low_vram=True)[0]
+    service.delete(job.id)
+    service._store.close()
+
+    reopened = JobStore(data)
+    assert reopened.get(job.id) is None
+    assert reopened.all_jobs() == []
+    reopened.close()
+
+
+def test_delete_unknown_job_is_keyerror(tmp_path: Path) -> None:
+    service = make_service(tmp_path)
+    with pytest.raises(KeyError):
+        service.delete("nope")

@@ -62,6 +62,7 @@
   td button { background: var(--panel2); color: var(--text);
               border: 1px solid var(--border); border-radius: 6px;
               padding: 4px 10px; cursor: pointer; font-size: 13px; }
+  td button.del { color: #ff9d9d; }
   .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
              gap: 16px; }
   .card { background: var(--panel); border: 1px solid var(--border);
@@ -123,6 +124,28 @@ import './vendor/model-viewer.min.js';
 const $ = (id) => document.getElementById(id);
 const files = [];           // {file, token|null, previewUrl}
 const outbox = loadOutbox(); // submits the browser believes it made but the server may not have
+
+// crypto.randomUUID exists only in secure contexts (https or localhost). On a
+// plain-HTTP LAN address — how phones reach this server — it is undefined, and
+// every submit threw. Fall back to getRandomValues (available everywhere) with
+// a manual RFC-4122 v4 shape; last resort Math.random, which is fine for a
+// client-supplied dedup key that never leaves the browser as a secret.
+function newClientId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 16; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;  // version 4
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;  // variant 10xx
+  const hex = [...bytes].map(b => b.toString(16).padStart(2, '0'));
+  return `${hex.slice(0, 4).join('')}-${hex.slice(4, 6).join('')}-${hex.slice(6, 8).join('')}-` +
+         `${hex.slice(8, 10).join('')}-${hex.slice(10, 16).join('')}`;
+}
 
 // ---- outbox: client-side memory of every submit, auto-retried (durability rule 4/5)
 
@@ -237,7 +260,7 @@ $('convertBtn').addEventListener('click', async () => {
       }
       entry.token = (await res.json()).token;
     }
-    const clientId = crypto.randomUUID();
+    const clientId = newClientId();
     const entry = {client_id: clientId, tokens: files.map(f => f.token),
                    mode: fusion ? 'fusion' : 'batch', low_vram: lowVram};
     outbox.push(entry); saveOutbox();
@@ -277,6 +300,7 @@ function renderJobs(jobs) {
     const when = new Date(j.created * 1000).toLocaleTimeString();
     const photos = j.photos.length;
     const canRetry = j.status === 'failed' || j.status === 'rejected';
+    const canDelete = j.status !== 'running';
     return `<tr>
       <td>${when}</td>
       <td>${j.kind === 'fusion' ? `fusion (${photos} views)` : `single`}</td>
@@ -285,7 +309,8 @@ function renderJobs(jobs) {
       <td>${j.low_vram ? 'low-VRAM' : 'standard'}</td>
       <td>${j.error ? `<div class="err">${escapeHtml(j.error)}</div>` : ''}
           ${canRetry ? `<button onclick="retryJob('${j.id}')">retry</button>` : ''}
-          ${j.status === 'done' && j.model ? `<a href="/models/${j.model}" download>download</a>` : ''}</td>
+          ${j.status === 'done' && j.model ? `<a href="/models/${j.model}" download>download</a>` : ''}
+          ${canDelete ? `<button class="del" onclick="deleteJob('${j.id}')" title="delete job and its model files">delete</button>` : ''}</td>
     </tr>`;
   }).join('');
   area.innerHTML = `<table><thead><tr><th>time</th><th>kind</th><th>status</th>
@@ -301,6 +326,31 @@ window.retryJob = async function retryJob(id) {
   refreshJobs();
 };
 
+window.deleteJob = async function deleteJob(id) {
+  if (!confirm('Delete this job and its model files? This cannot be undone.')) return;
+  // Look up client_id BEFORE deleting: an outbox entry with the same client_id
+  // would otherwise resurrect the job on the next auto-repush (submit's
+  // idempotency check no longer finds the deleted job, so it would create one).
+  let clientId = null;
+  try {
+    const info = await fetch(`/api/job/${id}`);
+    if (info.ok) clientId = (await info.json()).client_id;
+  } catch { /* offline: delete anyway, outbox cleanup is best-effort */ }
+  const res = await fetch(`/api/job/${id}/delete`, {method: 'POST'});
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    banner(err.error || `delete failed (${res.status})`);
+    return;
+  }
+  if (clientId) {
+    for (let i = outbox.length - 1; i >= 0; i--) {
+      if (outbox[i].client_id === clientId) outbox.splice(i, 1);
+    }
+    saveOutbox();
+  }
+  refreshJobs();
+};
+
 function renderGallery(jobs) {
   const done = jobs.filter(j => j.status === 'done' && j.model);
   $('galleryEmpty').style.display = done.length ? 'none' : 'block';
@@ -310,7 +360,8 @@ function renderGallery(jobs) {
         shadow-intensity="1" exposure="1" environment-image="neutral"></model-viewer>
       <div class="meta">
         <span>${j.kind === 'fusion' ? `fusion · ${j.photos.length} views` : 'single photo'}</span>
-        <a href="/models/${j.model}" download>download GLB</a>
+        <span><a href="/models/${j.model}" download>download GLB</a>
+          · <a href="#" onclick="deleteJob('${j.id}');return false">delete</a></span>
       </div>
     </div>`).join('');
 }

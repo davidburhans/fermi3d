@@ -185,6 +185,53 @@ class ConversionService:
             return self._store.transition(queued.id, JobStatus.REJECTED, error=gate_reason)
         return queued
 
+    def delete(self, job_id: str) -> None:
+        """Delete a finished/queued job and its files.
+
+        RUNNING jobs are refused: the inference subprocess is a child of this
+        process and deleting its record mid-run would orphan both the process
+        and its output. QUEUED is safe — the worker skips jobs that vanish
+        between the queue read and the run (see _run_one's KeyError guard).
+
+        Uploads are only unlinked when no other job references the token;
+        a repush or a batch resubmit can share tokens between jobs.
+        """
+        job = self._store.get(job_id)
+        if job is None:
+            raise KeyError(f"unknown job {job_id!r}")
+        if job.status is JobStatus.RUNNING:
+            raise ValueError(
+                f"job {job_id!r} is running; wait for it to finish before deleting"
+            )
+        self._store.delete(job_id)
+        self._remove_job_files(job)
+
+    def _remove_job_files(self, job: Job) -> None:
+        """Best-effort cleanup of the job's GLB(s) and unreferenced uploads.
+
+        Deletion of the record already succeeded and is journaled; a file that
+        resists removal (permissions, already gone) must not fail the request —
+        the user asked to forget the job, and the journal remembers that.
+        """
+        for name in (f"{job.id}.glb", job.model):
+            if not name:
+                continue
+            try:
+                (self._config.models_dir / name).unlink(missing_ok=True)
+            except OSError:
+                pass
+        referenced = {
+            token for other in self._store.all_jobs() for token in other.photos
+        }
+        for token in job.photos:
+            if token in referenced:
+                continue
+            try:
+                for staged in self._config.uploads_dir.glob(f"{token}.*"):
+                    staged.unlink()
+            except OSError:
+                pass
+
     # -- worker ------------------------------------------------------------------
 
     def heal_interrupted(self) -> int:
@@ -227,12 +274,20 @@ class ConversionService:
             self._worker = None
 
     def _run_one(self, job: Job) -> None:
-        """Re-check the gate, run the job, post-process. Never raises."""
-        gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
-        if not gate_ok:
-            self._store.transition(job.id, JobStatus.REJECTED, error=gate_reason)
+        """Re-check the gate, run the job, post-process. Never raises.
+
+        A job deleted between the queue read and here raises KeyError from the
+        first transition; that is an expected race, not a failure, so it is
+        swallowed and the worker moves on.
+        """
+        try:
+            gate_ok, gate_reason = self._gate.check(self._probe, job.low_vram)
+            if not gate_ok:
+                self._store.transition(job.id, JobStatus.REJECTED, error=gate_reason)
+                return
+            running = self._store.transition(job.id, JobStatus.RUNNING)
+        except KeyError:
             return
-        running = self._store.transition(job.id, JobStatus.RUNNING)
         try:
             if running.kind == KIND_SINGLE:
                 result = self._run_single(running)
