@@ -76,6 +76,27 @@
   .card .meta { padding: 10px 14px; font-size: 13px; color: var(--muted);
                 display: flex; justify-content: space-between; align-items: center; }
   .card .meta a { color: var(--accent); }
+  .card .meta button { background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 3px 9px;
+    cursor: pointer; font-size: 12px; }
+  /* Large-preview modal. Its model-viewer is STATIC markup: polling never
+     rebuilds it, so the user's zoom/orbit survives every 2.5 s refresh. */
+  #modal[hidden] { display: none; }
+  #modal { position: fixed; inset: 0; z-index: 100; }
+  #modalBackdrop { position: absolute; inset: 0; background: rgba(0, 0, 0, .72); }
+  #modalPanel { position: absolute; inset: 3vh 3vw; display: flex; flex-direction: column;
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    overflow: hidden; }
+  #modalHead { display: flex; gap: 10px; align-items: center; padding: 10px 14px;
+    border-bottom: 1px solid var(--border); font-size: 14px; }
+  #modalHead .spacer { flex: 1; }
+  #modalHead button, #modalHead a { background: var(--panel2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px; padding: 5px 10px;
+    cursor: pointer; font-size: 13px; text-decoration: none; }
+  #bigViewer { flex: 1; width: 100%; display: block; background: var(--panel2);
+    --poster-color: transparent; }
+  #modalHint { padding: 6px 14px; color: var(--muted); font-size: 12px;
+    border-top: 1px solid var(--border); }
   .empty { color: var(--muted); padding: 12px 2px; }
 </style>
 </head>
@@ -122,6 +143,22 @@
     <div class="empty" id="galleryEmpty">Finished models appear here.</div>
   </section>
 </main>
+
+<div id="modal" hidden>
+  <div id="modalBackdrop"></div>
+  <div id="modalPanel" role="dialog" aria-modal="true" aria-label="3D model preview">
+    <div id="modalHead">
+      <span id="modalTitle"></span>
+      <span class="spacer"></span>
+      <button id="modalRotate" title="toggle auto-rotate">auto-rotate: off</button>
+      <a id="modalDownload" href="#" download>download GLB</a>
+      <button id="modalClose" title="close (Esc)">✕ close</button>
+    </div>
+    <model-viewer id="bigViewer" camera-controls
+      shadow-intensity="1" exposure="1" environment-image="neutral"></model-viewer>
+    <div id="modalHint">drag to orbit · scroll or pinch to zoom · two-finger drag to pan · Esc to close</div>
+  </div>
+</div>
 
 <script type="module">
 import './vendor/model-viewer.min.js';
@@ -386,6 +423,11 @@ function renderGallery(jobs) {
   $('galleryEmpty').style.display = done.length ? 'none' : 'block';
   const gallery = $('gallery');
   const seen = new Set(done.map(j => j.id));
+  galleryJobs.clear();
+  for (const j of done) galleryJobs.set(j.id, j);
+  // If the job being previewed in the modal was deleted (here or in another
+  // tab), close the modal instead of leaving a dead viewer on screen.
+  if (openJobId !== null && !seen.has(openJobId)) closeModal();
   // Deletions FIRST, so the placement pass below sees the final sibling
   // structure and never moves a card that is already where it belongs.
   for (const [id, entry] of [...galleryCards]) {
@@ -418,6 +460,53 @@ function renderGallery(jobs) {
 }
 
 const galleryCards = new Map(); // job id -> {model, el}
+const galleryJobs = new Map();  // job id -> latest job record, for the enlarge button
+let openJobId = null;           // job currently shown in the modal, if any
+
+// ---- large preview modal ------------------------------------------------------
+// The modal and its model-viewer are STATIC DOM (see the markup): nothing in
+// the poll path rebuilds them, so the camera the user set survives refreshes.
+// openModal only swaps `src` when a DIFFERENT model is requested, so
+// re-opening the same model is instant and no reload flicker occurs.
+
+function openModal(j) {
+  openJobId = j.id;
+  $('modalTitle').textContent =
+    (j.kind === 'fusion' ? `fusion · ${j.photos.length} views` : 'single photo') + ` — ${j.id}`;
+  const dl = $('modalDownload');
+  dl.href = `/models/${j.model}`;
+  dl.download = `${j.id}.glb`;
+  const viewer = $('bigViewer');
+  const src = `/models/${j.model}`;
+  if (viewer.getAttribute('src') !== src) viewer.setAttribute('src', src);
+  $('modal').hidden = false;
+  document.body.style.overflow = 'hidden';
+}
+
+function closeModal() {
+  openJobId = null;
+  $('modal').hidden = true;
+  document.body.style.overflow = '';
+}
+
+function enlargeJob(id) {
+  const j = galleryJobs.get(id);
+  if (j) openModal(j);
+}
+window.enlargeJob = enlargeJob;
+
+$('modalClose').addEventListener('click', closeModal);
+$('modalBackdrop').addEventListener('click', closeModal);
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && !$('modal').hidden) closeModal();
+});
+$('modalRotate').addEventListener('click', () => {
+  const v = $('bigViewer');
+  const on = v.hasAttribute('auto-rotate');
+  if (on) v.removeAttribute('auto-rotate');
+  else v.setAttribute('auto-rotate', '');
+  $('modalRotate').textContent = `auto-rotate: ${on ? 'off' : 'on'}`;
+});
 
 function makeCard(j) {
   const card = document.createElement('div');
@@ -427,7 +516,8 @@ function makeCard(j) {
         shadow-intensity="1" exposure="1" environment-image="neutral"></model-viewer>
       <div class="meta">
         <span>${j.kind === 'fusion' ? `fusion · ${j.photos.length} views` : 'single photo'}</span>
-        <span><a href="/models/${j.model}" download>download GLB</a>
+        <span><button onclick="enlargeJob('${j.id}')" title="open a large preview">⛶ enlarge</button>
+          <a href="/models/${j.model}" download>download GLB</a>
           · <a href="#" onclick="deleteJob('${j.id}');return false">delete</a></span>
       </div>`;
   return card;

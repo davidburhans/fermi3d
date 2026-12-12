@@ -17,10 +17,13 @@ const here = dirname(fileURLToPath(import.meta.url));
 const html = readFileSync(join(here, '..', '..', 'showcase', 'index.html'), 'utf8');
 
 // --- extract the render functions and their state from the page source -------
-const names = ['renderJobs', 'renderGallery', 'makeCard', 'jobsSignature', 'updateElapsed', 'escapeHtml'];
+const names = ['renderJobs', 'renderGallery', 'makeCard', 'jobsSignature', 'updateElapsed',
+               'escapeHtml', 'openModal', 'closeModal', 'enlargeJob'];
 const parts = [
   html.match(/let lastJobsSig = .*?\n/)[0],
   html.match(/const galleryCards = .*?\n/)[0],
+  html.match(/const galleryJobs = .*?\n/)[0],
+  html.match(/let openJobId = .*?\n/)[0],
 ];
 for (const name of names) {
   const m = html.match(new RegExp(`function ${name}\\(.*?\\n\\}\\n`, 's'));
@@ -90,7 +93,10 @@ class MiniNode {
   }
   get innerHTML() { return this._innerHTML; }
   addEventListener() {}
-  setAttribute() {}
+  getAttribute(name) { return this._attrs ? (this._attrs[name] ?? null) : null; }
+  setAttribute(name, value) { (this._attrs ||= {})[name] = String(value); }
+  hasAttribute(name) { return this._attrs != null && name in this._attrs; }
+  removeAttribute(name) { if (this._attrs) delete this._attrs[name]; }
   querySelector() { return null; }
 }
 
@@ -103,11 +109,12 @@ globalThis.document = {
   getElementById: el,
   createElement: (tag) => { stats.creates++; return new MiniNode(tag); },
   querySelector: () => null,
+  body: new MiniNode('body'),
 };
 globalThis.window = {};
 globalThis.$ = (id) => document.getElementById(id);
 
-const { renderJobs, renderGallery } = await import(modPath);
+const { renderJobs, renderGallery, openModal, closeModal, enlargeJob } = await import(modPath);
 
 const job = (over = {}) => ({
   id: 'abc123', kind: 'single', photos: ['t1'], low_vram: true, status: 'done',
@@ -206,5 +213,45 @@ renderJobs([job({ id: 'e1', status: 'failed', error: 'boom' })]);
 const beforeErr = stats.innerHTMLSets.jobsArea;
 renderJobs([job({ id: 'e1', status: 'failed', error: 'boom2' })]);
 check('error-change rerender', stats.innerHTMLSets.jobsArea > beforeErr);
+
+// --- modal: persistent, zoom-preserving, delete-aware ---------------------------
+renderGallery(g1); // repopulate the gallery (and galleryJobs) with g2 (newest), g1
+const modalJob = { id: 'g1', kind: 'single', photos: ['t'], low_vram: true, status: 'done',
+                   created: 1000, updated: 2000, elapsed: 0, client_id: 'c', error: '',
+                   model: 'g1.glb' };
+enlargeJob('g1');
+check('enlarge opens the modal with the right model',
+  el('modal').hidden === false && el('bigViewer').getAttribute('src') === '/models/g1.glb');
+check('body scroll locked while open', document.body.style.overflow === 'hidden');
+
+// Polling must not touch the modal or its viewer (the flicker lesson, applied
+// to the modal: a rebuilt viewer would lose the user's zoom every 2.5 s).
+const modalSetsBefore = stats.innerHTMLSets['modal'] || 0;
+const attachesBeforeModal = stats.attaches;
+renderGallery(g1);
+check('poll keeps the modal open', el('modal').hidden === false);
+check('poll does not rebuild modal markup', (stats.innerHTMLSets['modal'] || 0) === modalSetsBefore);
+check('poll does not move modal DOM', stats.attaches === attachesBeforeModal);
+
+// Re-opening the SAME model must not change src (no reload, no flicker).
+const srcBefore = el('bigViewer').getAttribute('src');
+closeModal();
+enlargeJob('g1');
+check('re-open same model: src unchanged', el('bigViewer').getAttribute('src') === srcBefore);
+
+// Opening a DIFFERENT model swaps src once.
+enlargeJob('g2');
+check('different model swaps src', el('bigViewer').getAttribute('src') === '/models/g2.glb');
+
+// Deleting the open job (from another tab, or here) closes the modal.
+renderGallery([g1[0]]); // only g2 remains; g1... wait g2 is open. Delete g2 instead:
+renderGallery([g1[1]]); // only g1 remains; the open job g2 is gone
+check('deleting the open job closes the modal', el('modal').hidden === true);
+check('body scroll restored', document.body.style.overflow === '');
+
+// enlargeJob on an unknown id is a no-op, not a crash.
+closeModal();
+enlargeJob('does-not-exist');
+check('enlarge unknown id is a no-op', el('modal').hidden === true);
 
 process.exit(failures === 0 ? 0 : 1);
