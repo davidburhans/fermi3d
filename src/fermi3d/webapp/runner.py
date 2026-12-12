@@ -62,6 +62,7 @@ class Pixal3DRunner:
         self._model = str(self._root / "weights" / "Pixal3D")
         self._infer = self._root / "vendor" / "Pixal3D" / "inference.py"
         self._infer_mv = self._root / "vendor" / "Pixal3D" / "inference_mv.py"
+        self._capability_cache: dict[str, bool] = {}
 
     def run_single(self, *, photo: Path, output: Path, low_vram: bool) -> RunResult:
         command = [
@@ -86,7 +87,11 @@ class Pixal3DRunner:
         return self._execute(command, output)
 
     def _env(self) -> dict[str, str]:
-        """Environment mirroring run_pixal3d.sh: vendor paths, sdpa, alloc conf."""
+        """Environment mirroring run_pixal3d.sh: vendor paths, sdpa, alloc conf, NAF.
+
+        Capability probes (flash_attn, natten) are cached: they answer the same
+        question every job and spawning an interpreter per job wastes seconds.
+        """
         env = dict(os.environ)
         env["PYTHONPATH"] = os.pathsep.join(
             [str(self._root / "vendor" / "TRELLIS.2"), str(self._root / "vendor" / "Pixal3D")]
@@ -96,15 +101,29 @@ class Pixal3DRunner:
         env["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
         # flash_attn cannot be built for sm_120 here; prefer it only if importable.
         if "ATTN_BACKEND" not in env:
+            env["ATTN_BACKEND"] = "flash_attn" if self._can_import("flash_attn") else "sdpa"
+        # NAF upsampling needs the natten CUDA extension, which has no sm_120
+        # support. Without this the job dies in _load_naf() ~30 s in (observed
+        # 2026-11-11 via the webapp); inference.py honours FERMI3D_NO_NAF=1 by
+        # skipping NAF, at the cost of slightly softer high-res detail.
+        if "FERMI3D_NO_NAF" not in env and not self._can_import("natten"):
+            env["FERMI3D_NO_NAF"] = "1"
+        return env
+
+    def _can_import(self, module: str) -> bool:
+        """Cached `python -c "import <module>"` probe against the pixal3d venv."""
+        cached = self._capability_cache.get(module)
+        if cached is None:
             try:
                 subprocess.run(
-                    [self._python, "-c", "import flash_attn"],
-                    capture_output=True, timeout=60, check=True,
+                    [self._python, "-c", f"import {module}"],
+                    capture_output=True, timeout=120, check=True,
                 )
-                env["ATTN_BACKEND"] = "flash_attn"
-            except Exception:  # noqa: BLE001 — any failure means "use sdpa"
-                env["ATTN_BACKEND"] = "sdpa"
-        return env
+                cached = True
+            except Exception:  # noqa: BLE001 — any failure means "not available"
+                cached = False
+            self._capability_cache[module] = cached
+        return cached
 
     def _execute(self, command: list[str], output: Path) -> RunResult:
         """Run one inference command, capturing the log tail for the UI."""

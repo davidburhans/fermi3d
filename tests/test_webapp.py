@@ -306,3 +306,73 @@ def test_heal_interrupted_marks_running_as_failed(tmp_path: Path) -> None:
     assert service.heal_interrupted() == 1
     assert service.get_job(job.id).status is JobStatus.FAILED
     assert "restarted" in service.get_job(job.id).error
+
+# -- runner environment (NAF / attention backend) --------------------------------
+
+
+class FakePythonRunner:
+    """Pixal3DRunner pointed at a fake interpreter, for _env() tests.
+
+    The fake python exits 0 only for modules listed in `importable`, so the
+    capability probes take deterministic answers without a real GPU env.
+    """
+
+    def __init__(self, tmp_path: Path, importable: set[str]) -> None:
+        from fermi3d.webapp.runner import Pixal3DRunner
+
+        fake = tmp_path / "fakepython"
+        # Invoked as: fakepython -c "import <module>" — the module is the last
+        # word of $2, not $3.
+        fake.write_text(
+            "#!/bin/sh\n"
+            "mod=$(echo \"$2\" | awk '{print $NF}')\n"
+            "case \"$mod\" in\n"
+            + "".join(f"  {m}) exit 0;;\n" for m in sorted(importable))
+            + "  *) exit 1;;\n"
+            "esac\n"
+        )
+        fake.chmod(0o755)
+        self.runner = Pixal3DRunner(repo_root=tmp_path, python=fake)
+
+
+def test_env_disables_naf_when_natten_missing(tmp_path: Path) -> None:
+    """Regression: a webapp job died ~30 s in because NAF loading needs natten,
+    which cannot be built for sm_120. run_pixal3d.sh sets FERMI3D_NO_NAF=1 in
+    that case; the runner must do the same or every webapp job fails."""
+    harness = FakePythonRunner(tmp_path, importable=set())  # nothing importable
+    env = harness.runner._env()
+    assert env["FERMI3D_NO_NAF"] == "1"
+    assert env["ATTN_BACKEND"] == "sdpa"
+
+
+def test_env_keeps_naf_when_natten_present(tmp_path: Path) -> None:
+    harness = FakePythonRunner(tmp_path, importable={"natten", "flash_attn"})
+    env = harness.runner._env()
+    assert "FERMI3D_NO_NAF" not in env
+    assert env["ATTN_BACKEND"] == "flash_attn"
+
+
+def test_env_respects_explicit_naf_override(tmp_path: Path) -> None:
+    """An operator-forced FERMI3D_NO_NAF wins over the probe, both directions."""
+    import os
+
+    harness = FakePythonRunner(tmp_path, importable={"natten"})
+    old = os.environ.get("FERMI3D_NO_NAF")
+    os.environ["FERMI3D_NO_NAF"] = "1"
+    try:
+        env = harness.runner._env()
+        assert env["FERMI3D_NO_NAF"] == "1"
+    finally:
+        if old is None:
+            del os.environ["FERMI3D_NO_NAF"]
+        else:
+            os.environ["FERMI3D_NO_NAF"] = old
+
+
+def test_capability_probes_are_cached(tmp_path: Path) -> None:
+    """Probes answer once per process; a second _env() must not re-spawn python."""
+    harness = FakePythonRunner(tmp_path, importable=set())
+    harness.runner._env()
+    calls_after_first = len(harness.runner._capability_cache)
+    harness.runner._env()
+    assert len(harness.runner._capability_cache) == calls_after_first
