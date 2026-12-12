@@ -4,15 +4,19 @@
 # Why serial and why one process per photo:
 #   Measured peak VRAM on this box (RTX 5090, one photo, 1536 cascade):
 #     standard mode  24,730 MiB   (87 s)
-#     --low_vram      6,844 MiB  (112 s)
-#   Upstream documents "~18 GB", which the measurement contradicts by nearly 7 GB — the gate below
-#   uses the measured figures, not the doc figure. Both modes need the card to themselves, so this
-#   runs with basalt stopped, and each photo gets its own process so the CUDA context is torn down
-#   between them rather than accumulating.
+#     --low_vram      8,602 MiB  (114 s)
+#   Both figures are for the 1536 cascade. The low-VRAM number used to read 6,844 MiB,
+#   measured when the flag also dropped the cascade to 1024; that configuration is gone, so the
+#   figure was replaced by measurement rather than scaled by guesswork.
+#   Upstream documents "~18 GB", which the standard measurement contradicts by nearly 7 GB — the
+#   gate below uses the measured figures, not the doc figure. Both modes need the card to
+#   themselves, so this runs with basalt stopped, and each photo gets its own process so the CUDA
+#   context is torn down between them rather than accumulating.
 #
 # Usage:
-#   ./run_pixal3d.sh                      # all photos, standard mode, 1536 res, needs ~25 GB free
-#   ./run_pixal3d.sh --low_vram           # ~7 GB peak, fits a 16 GB card, ~29% slower
+#   ./run_pixal3d.sh                      # all photos, standard mode, 1536 res, needs ~30 GB free
+#   ./run_pixal3d.sh --low_vram           # ~9 GB peak, fits a 16 GB card, ~31% slower
+#   ./run_pixal3d.sh --resolution 1024    # cheaper cascade: 7,299 MiB peak, fewer triangles
 #   ./run_pixal3d.sh --fov 0.35           # override the default manual FOV (0.2 rad)
 #   FERMI3D_SOURCE=in FERMI3D_OUT=out ./run_pixal3d.sh
 #
@@ -156,12 +160,13 @@ echo "  attention backend: $ATTN_BACKEND" | tee -a "$LOG"
 # MiB figure came from upstream's "~18 GB" claim and would have let a 24 GB card start a run that
 # then died partway through mesh extraction.
 #
-# The low-VRAM figure is STALE: 6,844 MiB was measured against a 1024 cascade, and both modes now
-# run 1536 (see CASCADE_RESOLUTION in src/fermi3d/webapp/runner.py and RESOLUTION_ARGS below).
+# The low-VRAM figure is measured, not scaled: 8,602 MiB peak for a 12.5 Mpx photo at the 1536
+# cascade on 2026-12-11, against 7,299 MiB at 1024 for the same photo. The gate sits above the
+# peak because the token-budget loop can hold at 1536 on a scene denser than the probe photo.
 # Keep these in step with VramGate in src/fermi3d/webapp/gpu.py — they drifted once already.
 free_mib=$(nvidia-smi --query-gpu=memory.free --format=csv,noheader,nounits | head -1 | tr -d ' ')
 needed=29500
-[[ "$*" == *--low_vram* ]] && needed=9000
+[[ "$*" == *--low_vram* ]] && needed=11000
 if [[ "${free_mib:-0}" -lt "$needed" ]]; then
   echo "" | tee -a "$LOG"
   echo "NOT ENOUGH FREE VRAM: ${free_mib} MiB free, ~$((needed/1000)) GB needed." | tee -a "$LOG"

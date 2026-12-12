@@ -36,20 +36,18 @@ class VramGate:
     """
 
     standard_needed_mib: int = 29_500
-    #: PROVISIONAL AND PROBABLY TOO LOW — see below.
+    #: Measured 2026-12-11 on the 5090 with models offloaded on demand: 8,602 MiB
+    #: peak for a 12.5 Mpx photo at the 1536 cascade (114 s), against 7,299 MiB for
+    #: the same photo at 1024 (83 s). Both modes now run 1536, so the figure that
+    #: used to sit here — 9,000, derived from upstream's 6,844 MiB at 1024 — was
+    #: measuring a configuration nothing runs any more.
     #:
-    #: 9,000 was measured against a 1024 cascade (6,844 MiB peak). Both modes now
-    #: run the 1536 cascade (CASCADE_RESOLUTION), so that measurement no longer
-    #: describes what low-VRAM mode does. The new peak is strictly greater than
-    #: 6,844 (activations grow with the decode grid, 64^3 -> 96^3) and strictly
-    #: less than 24,730 (models are still offloaded). No measurement falls inside
-    #: that interval, so any replacement number here would be invented rather than
-    #: derived — it is deliberately left at the stale value with this warning
-    #: attached instead.
-    #:
-    #: RECALIBRATE FROM THE FIRST REAL RUN: the job records vram_free_mib at start,
-    #: so a low-VRAM run that OOMs says exactly how far short it fell.
-    low_vram_needed_mib: int = 9_000
+    #: 11,000 is the measured peak plus headroom for the CUDA context and
+    #: fragmentation. It is deliberately not the peak itself: the token-budget loop
+    #: can step the cascade down on a voxel-heavy scene, but it can also hold at
+    #: 1536 on one that is not, and a scene denser than the probe photo would push
+    #: activations past this measurement.
+    low_vram_needed_mib: int = 11_000
 
     def needed_mib(self, low_vram: bool) -> int:
         return self.low_vram_needed_mib if low_vram else self.standard_needed_mib

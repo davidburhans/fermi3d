@@ -70,7 +70,7 @@ that fixes it and exits non-zero if anything failed.
 .venv/bin/python -m fermi3d.webapp.server     # or: showcase/serve.sh start  (runs under systemd --user)
 ```
 
-- Drop one or more photos. **Low-VRAM mode is on by default** (~7 GB peak instead of ~25 GB).
+- Drop one or more photos. **Low-VRAM mode is on by default** (~8.6 GB peak instead of ~25 GB).
 - **Batch** (default): each photo becomes its own model. Tick **Fuse** to combine several photos
   into one model — they are placed evenly around the object (first photo = front view), so it works
   best on shots actually taken walking around the subject.
@@ -133,7 +133,10 @@ nearly 7 GB higher, so the gates use the measured peaks plus headroom, not the d
 | mode | peak VRAM | time | fits 16 GB? |
 |---|---|---|---|
 | standard | **24,730 MiB** | 87 s | no |
-| `--low_vram` | **6,844 MiB** | 112 s | yes |
+| `--low_vram` | **8,602 MiB** | 114 s | yes |
+
+Both rows are the **1536 cascade**. The low-VRAM figure was measured on 2026-12-11 with a
+12.5 Mpx photo; the same photo at the 1024 cascade peaks at 7,299 MiB and takes 83 s.
 
 **Both modes now run the 1536 cascade.** Upstream Pixal3D defaults the cascade to
 `1024 if --low_vram else 1536`, which quietly halves output resolution whenever low-VRAM mode is
@@ -142,17 +145,18 @@ branch in the pipeline is a `to(device)`/`cpu()` pair) — and upstream document
 `--low_vram --resolution 1536` as supported. So the cascade is pinned explicitly in both
 `run_pixal3d.sh` and the webapp, and quality no longer depends on the memory toggle.
 
-> ⚠️ **The 6,844 MiB figure above was measured against a 1024 cascade and no longer describes
-> low-VRAM mode.** The new peak is above it and below 24,730, and nothing has been measured inside
-> that range. The low-VRAM VRAM gate (9,000 MiB) is therefore stale and may admit a run that then
-> OOMs. It is deliberately left at the stale value rather than replaced with an invented number;
-> a low-VRAM job records `vram_free_mib`, so the first real run says exactly how far short it fell.
+The quality difference is real and now measured, on one photo:
+
+| cascade | triangles | vertices | file |
+|---|---|---|---|
+| 1536 | **983,447** | 702,033 | 36 MB |
+| 1024 | 927,572 | 659,252 | 34 MB |
+
+Low-VRAM mode additionally uses a slightly softer base-colour texture. **On a 16 GB card, use it** —
+the gate is set to 11,000 MiB, which clears the measured 8,602 peak plus headroom.
 
 To go back to the cheaper cascade, pass it explicitly: `./run_pixal3d.sh --low_vram --resolution
 1024`, or set `FERMI3D_RESOLUTION=1024`.
-
-Low-VRAM mode additionally uses a slightly softer base-colour texture, but equivalent topology
-(~926k triangles vs ~924k). **On a 16 GB card, use it.**
 
 The standard peak above is one photo. Across inputs it ranges 24,730 → ≥28,876 MiB, which is why the
 VRAM gate asks for 29,500 MiB rather than the calibration peak plus a small margin.

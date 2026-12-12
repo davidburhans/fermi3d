@@ -158,7 +158,10 @@ def test_submit_is_idempotent_per_client_id(tmp_path: Path) -> None:
 
 def test_gate_uses_measured_thresholds() -> None:
     gate = VramGate()
-    assert gate.needed_mib(True) == 9_000
+    # 11,000 not the 8,602 measured peak: the gate clears the peak plus headroom
+    # for the CUDA context, and a denser scene than the probe photo would push
+    # activations past the measurement.
+    assert gate.needed_mib(True) == 11_000
     # 29,500 not the 24,730 calibration peak: the 1536 cascade reached >=28,876
     # MiB on a 1024x1024 PNG (2026-12-11), so the threshold has to clear the worst
     # input seen, not the one that was measured.
@@ -168,7 +171,7 @@ def test_gate_uses_measured_thresholds() -> None:
 def test_gate_rejects_when_vram_short_and_names_numbers() -> None:
     fits, reason = VramGate().check(FakeProbe(free_mib=1_200), low_vram=True)
     assert not fits
-    assert "1200 MiB free" in reason and "9 GB needed" in reason
+    assert "1200 MiB free" in reason and "11 GB needed" in reason
 
 
 def test_gate_rejects_when_probe_explodes() -> None:
@@ -178,7 +181,7 @@ def test_gate_rejects_when_probe_explodes() -> None:
 
 
 def test_gate_accepts_when_vram_sufficient() -> None:
-    fits, _ = VramGate().check(FakeProbe(free_mib=10_000), low_vram=True)
+    fits, _ = VramGate().check(FakeProbe(free_mib=12_000), low_vram=True)
     assert fits
 
 
@@ -764,18 +767,87 @@ def test_fusion_also_pins_the_cascade(tmp_path: Path) -> None:
     assert "--resolution" in source and "CASCADE_RESOLUTION" in source
 
 
-def test_the_low_vram_vram_threshold_is_flagged_as_unvalidated() -> None:
-    """9,000 MiB was measured at a 1024 cascade; both modes now run 1536.
+def test_the_resolution_actually_used_is_preserved_beside_the_tail() -> None:
+    """A degraded cascade must survive a long traceback, not just the last 40 lines.
 
-    This test does not assert a replacement number — there is no measurement to
-    derive one from. It asserts the staleness cannot be silently forgotten: if
-    someone recalibrates, they must update this test and the comment together.
+    The sampling banner and the token-budget warning are printed without a leading
+    bracket, so neither matched the stage-banner pattern and both were lost whenever
+    the traceback filled the tail — which is exactly when the run failed and the
+    resolution matters most.
     """
+    from fermi3d.webapp.runner import summarise_log
+
+    filler = "\n".join(f"traceback frame {i}" for i in range(80))
+    log = f"Sampling HR shape SLat (proj, 1280)\n{filler}\nCUDA out of memory"
+    summary = summarise_log(log)
+    assert "1280" in summary
+    assert "CUDA out of memory" in summary
+    assert "--- cascade used ---" in summary
+
+
+def test_cascade_resolution_reads_the_last_sampling_banner() -> None:
+    """The last banner wins: several stages print one, and only the last is final."""
+    from fermi3d.webapp.runner import cascade_resolution
+
+    assert cascade_resolution("Sampling HR shape SLat (proj, 1536)") == 1536
+    assert cascade_resolution("(proj, 1536)\nSampling HR shape SLat (proj, 1152)") == 1152
+    assert cascade_resolution("nothing here") is None
+
+
+def test_a_degraded_cascade_is_recorded_on_the_job(tmp_path: Path) -> None:
+    """The resolution the run really used lands in the journal, not just the log.
+
+    Without this the token-budget step-down is invisible after the fact: the job
+    would say 1536 because that is what was asked for.
+    """
+    import dataclasses
+
+    from fermi3d.webapp.jobs import job_from_dict, job_to_dict, new_job
+
+    job = new_job(kind="single", photos=("a.png",), low_vram=False)
+    job = dataclasses.replace(job, status=JobStatus.RUNNING, cascade_resolution=1152)
+    restored = job_from_dict(job_to_dict(job))
+    assert restored.cascade_resolution == 1152
+
+    legacy = job_to_dict(job)
+    del legacy["cascade_resolution"]
+    assert job_from_dict(legacy).cascade_resolution is None
+
+
+def test_the_api_exposes_the_cascade_resolution() -> None:
+    """A quietly degraded output must be visible from the API alone."""
+    import dataclasses
+
+    from fermi3d.webapp.http_api import job_json
+    from fermi3d.webapp.jobs import new_job
+
+    job = new_job(kind="single", photos=("a.png",), low_vram=False)
+    job = dataclasses.replace(job, cascade_resolution=1152)
+    assert job_json(job)["cascade_resolution"] == 1152
+
+
+def test_the_low_vram_gate_clears_its_measured_peak() -> None:
+    """The gate must sit above the peak actually measured, not above a stale figure.
+
+    8,602 MiB was measured on the 5090 on 2026-12-11 for a 12.5 Mpx photo at the
+    1536 cascade. The gate must exceed it, and the CLI gate must agree with the
+    webapp one — the two drifted once already (27,000 here vs 29,500 there) and
+    nothing but this test ties them together.
+    """
+    import re
+    from pathlib import Path
+
     from fermi3d.webapp.gpu import VramGate
 
-    assert VramGate().low_vram_needed_mib == 9_000
-    doc = VramGate.__doc__ or ""
-    assert "1024" in doc or "PROVISIONAL" in doc.upper()
+    measured_peak_mib = 8_602
+    gate = VramGate()
+    assert gate.low_vram_needed_mib > measured_peak_mib
+
+    script = Path("run_pixal3d.sh").read_text()
+    cli_low = int(re.search(r"--low_vram\* \]\] && needed=(\d+)", script).group(1))
+    cli_standard = int(re.search(r"^needed=(\d+)", script, re.M).group(1))
+    assert cli_low == gate.low_vram_needed_mib
+    assert cli_standard == gate.standard_needed_mib
 
 
 def test_a_malformed_optional_int_is_rejected_with_its_value(tmp_path: Path) -> None:

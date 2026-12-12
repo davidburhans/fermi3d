@@ -374,7 +374,10 @@ class ConversionService:
             return
         if result.ok and result.output is not None:
             model_name = self._postprocess(running, result.output)
-            self._store.transition(running.id, JobStatus.DONE, model=model_name, error="")
+            self._store.transition(
+                running.id, JobStatus.DONE, model=model_name, error="",
+                cascade_resolution=result.cascade_resolution,
+            )
         else:
             self._store.transition(
                 running.id, JobStatus.FAILED, error=self._failure_text(running, result),

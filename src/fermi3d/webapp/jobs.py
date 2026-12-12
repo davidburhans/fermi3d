@@ -74,6 +74,11 @@ class Job:
     #: names this process's usage but never what ELSE was on the card, so without
     #: it a later failure cannot be told apart from "something else was running".
     vram_free_mib: int | None = None
+    #: The resolution the run actually sampled at. The request asks for
+    #: CASCADE_RESOLUTION, but the token-budget loop can step it down by 128 at a
+    #: time, so the two are not the same number and only this one describes the
+    #: output's detail. None when the run never reached sampling.
+    cascade_resolution: int | None = None
 
 
 def new_job(
@@ -132,6 +137,7 @@ def job_to_dict(job: Job) -> dict[str, object]:
         "error": job.error,
         "model": job.model,
         "vram_free_mib": job.vram_free_mib,
+        "cascade_resolution": job.cascade_resolution,
     }
 
 
@@ -177,4 +183,5 @@ def job_from_dict(record: dict[str, object]) -> Job:
         model=record.get("model"),  # type: ignore[arg-type]
         # Optional: journals written before it existed must still load.
         vram_free_mib=_optional_int(record, "vram_free_mib"),
+        cascade_resolution=_optional_int(record, "cascade_resolution"),
     )

@@ -41,6 +41,11 @@ class RunResult:
     elapsed_seconds: float
     exit_code: int
     oom: bool = False
+    #: The resolution actually sampled at, after the token-budget loop stepped the
+    #: cascade down. None when the run never reached sampling. This is a fact about
+    #: the output, not about the request: the cascade asked for is CASCADE_RESOLUTION,
+    #: and the two can differ on a voxel-heavy scene.
+    cascade_resolution: int | None = None
 
 
 class InferenceRunner(Protocol):
@@ -66,9 +71,26 @@ DEFAULT_FOV_RADIANS = 0.2
 #: "[ImageCond] ...", "[MoGe-2] ...", "[Done] ...".
 _STAGE_LINE = re.compile(r"^\[[A-Za-z][\w-]*\]")
 
+#: The one line that reports the resolution a run ACTUALLY used, which is not
+#: necessarily the one that was asked for. sample_shape_slat_cascade steps the
+#: cascade down by 128 at a time until its token budget fits, floored at 1024
+#: (pixal3d_image_to_3d.py:738-749), and announces the real value in the sampling
+#: banner. Without this, nothing recorded what quality a job really produced — the
+#: journal only ever held the cascade we requested.
+_CASCADE_USED = re.compile(r"Sampling HR shape SLat \(proj, (\d+)\)")
+
+#: Emitted when the requested resolution was reduced before sampling, or when the
+#: shape SLat was decoded at a different resolution than it was sampled at.
+_CASCADE_REDUCED = re.compile(
+    r"Due to the limited number of tokens, the resolution is reduced to (\d+)"
+)
+
 #: How much raw output to keep, and how many stage banners to keep beside it.
 MAX_LOG_LINES = 40
 MAX_STAGE_LINES = 30
+
+#: How many cascade facts to preserve beside the tail.
+MAX_CASCADE_LINES = 10
 
 #: How a CUDA OOM announces itself. Matched against the captured log rather than
 #: the exit code: the process exits 1 for every failure mode alike.
@@ -85,6 +107,11 @@ def summarise_log(log: str) -> str:
     rather than filtering traceback frames out of it — the tempting alternative,
     and the wrong one, because the final exception line is what you must not lose.
 
+    The cascade the run actually used is preserved too. It is printed inside the
+    sampling banner and the token-budget warning, neither of which starts with a
+    bracket, so neither would survive the tail on a long run — and the resolution
+    a job really ran at was otherwise unrecoverable.
+
     Example:
         >>> summarise_log("[Pipeline] Loading\\nboom")
         '--- stage progress ---\\n[Pipeline] Loading\\n--- last output ---\\nboom'
@@ -92,9 +119,35 @@ def summarise_log(log: str) -> str:
     lines = log.splitlines()
     tail = "\n".join(lines[-MAX_LOG_LINES:])
     stages = [line for line in lines if _STAGE_LINE.match(line)][-MAX_STAGE_LINES:]
-    if not stages:
+    cascade = [line for line in lines if _CASCADE_USED.search(line) or _CASCADE_REDUCED.search(line)]
+    cascade = cascade[-MAX_CASCADE_LINES:]
+    sections = []
+    if stages:
+        sections.append("--- stage progress ---\n" + "\n".join(stages))
+    if cascade:
+        sections.append("--- cascade used ---\n" + "\n".join(cascade))
+    if not sections:
         return tail
-    return "--- stage progress ---\n" + "\n".join(stages) + "\n--- last output ---\n" + tail
+    return "\n".join(sections) + "\n--- last output ---\n" + tail
+
+
+def cascade_resolution(log: str) -> int | None:
+    """The resolution the run actually sampled at, or None if the log never says.
+
+    This is the value after the token-budget loop stepped the cascade down, not the
+    one requested. None means the run died before sampling — which is itself the
+    answer for an OOM inside the sparse-structure stage.
+
+    Example:
+        >>> cascade_resolution("Sampling HR shape SLat (proj, 1280)")
+        1280
+        >>> cascade_resolution("no output") is None
+        True
+    """
+    matches = _CASCADE_USED.findall(log)
+    if not matches:
+        return None
+    return int(matches[-1])
 
 
 def is_oom(log: str) -> bool:
@@ -258,4 +311,5 @@ class Pixal3DRunner:
         log = (completed.stdout or "") + (completed.stderr or "")
         ok = completed.returncode == 0 and output.exists() and output.stat().st_size > 0
         return RunResult(ok, output if ok else None, summarise_log(log), elapsed,
-                         completed.returncode, oom=is_oom(log))
+                         completed.returncode, oom=is_oom(log),
+                         cascade_resolution=cascade_resolution(log))

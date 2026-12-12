@@ -58,6 +58,10 @@ def job_json(job: Job) -> dict[str, Any]:
         # Diagnostic: free VRAM at the moment the run started is what tells a
         # later OOM apart from contention with something else on the card.
         "vram_free_mib": job.vram_free_mib,
+        # Diagnostic: the resolution actually sampled at, which the token-budget
+        # loop can lower below what was asked for. Exposed so a quietly degraded
+        # output is visible without reading the stored log.
+        "cascade_resolution": job.cascade_resolution,
     }
 
 
