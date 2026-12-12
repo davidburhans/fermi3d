@@ -96,10 +96,24 @@ disallow_untyped_defs = true
 disallow_incomplete_defs = true
 check_untyped_defs = true
 
-# The vendored model packages ship no py.typed marker and two of them
-# (ben3, depth_pro_2) live in gitignored checkouts installed by setup_legacy.sh, so
-# their imports are unresolvable here by construction. Silence the import only;
-# attributes reached through them stay unchecked.
+# Optional at type-check time. The vendored model packages ship no py.typed
+# marker and three of them (ben3, depth_pro_2, and open3d with it) live in
+# gitignored checkouts installed by setup_legacy.sh; torch and safetensors are
+# the legacy stack's. A fresh `uv sync --extra dev` clone has NONE of these, so
+# mypy must stay clean in both that minimal venv and the full one setup builds.
+# Silence the import only; attributes reached through them stay unchecked where
+# they do have stubs.
 [[tool.mypy.overrides]]
-module = ["ben3.*", "depth_pro_2.*", "depth_anything_3.*", "open3d.*"]
+module = [
+    "ben3.*", "depth_pro_2.*", "depth_anything_3.*", "open3d.*",
+    "torch", "torchvision", "safetensors.*",
+]
 ignore_missing_imports = true
+
+# The one module with a `# type: ignore` whose necessity depends on whether
+# open3d happens to be installed: against its (over-narrow) py.typed stubs the
+# ignore is required; with open3d absent the call is Any and the identical ignore
+# becomes "unused". warn_unused_ignores stays on globally — relaxed here only.
+[[tool.mypy.overrides]]
+module = ["fermi3d.adapters.unproject_builder"]
+warn_unused_ignores = false

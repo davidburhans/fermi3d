@@ -204,9 +204,13 @@ def depth_stats(depth: npt.NDArray[np.floating], foreground: BoolArray | None) -
         return {"min_m": 0.0, "max_m": 0.0, "median_m": 0.0, "valid_fraction": 0.0}
 
     values = depth[keep].astype(np.float64)
+    # np.min/np.max, NOT values.min()/values.max(): numpy 2.5's stubs give
+    # ndarray.min three overloads, none of which match a bare no-argument call,
+    # so the method form fails type checking on a fresh clone while working
+    # fine at runtime. The module function has no such overload trap.
     return {
-        "min_m": float(values.min()),
-        "max_m": float(values.max()),
+        "min_m": float(np.min(values)),
+        "max_m": float(np.max(values)),
         "median_m": float(np.median(values)),
         "valid_fraction": float(keep.sum()) / total,
     }
